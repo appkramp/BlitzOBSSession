@@ -11,6 +11,7 @@
 namespace bss {
 
 class CatalogStore;
+class Emblems;
 class Renderer;
 class StatsClient;
 
@@ -19,6 +20,7 @@ struct Plugin {
 	StatsClient *client = nullptr;
 	CatalogStore *catalog = nullptr;
 	Renderer *renderer = nullptr;
+	Emblems *emblems = nullptr;
 };
 
 // Null before obs_module_post_load and after unload.
@@ -32,6 +34,8 @@ QString overlayText(const QString &key);
 QString uiText(const char *key);
 
 void openSettings();
+// What the connection is doing, in one line of OBS's language.
+QString connectionSummary();
 void registerOverlaySource();
 // Repaints every overlay source; called when the data, the catalogue or the
 // language changed.

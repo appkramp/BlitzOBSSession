@@ -11,6 +11,8 @@
 #include <QSet>
 #include <QString>
 
+#include <optional>
+
 namespace bss {
 
 // Numeric fields of `values.all`, summed. Kept generic — every numeric field
@@ -37,7 +39,13 @@ struct BattleRecord {
 	bool approximate = false;
 	QJsonObject all; // values.all
 
-	static bool fromJson(const QJsonObject &obj, BattleRecord &out);
+	// A rating battle's only.
+	int season = 0;                     // 0: may belong to two seasons
+	std::optional<double> ratingBefore; // absent below 3000, where the game hides it
+
+	// A rating battle may name no vehicle — `tankId` is then 0; a regular one
+	// always does.
+	static bool fromJson(const QJsonObject &obj, BattleRecord &out, bool rating = false);
 };
 
 struct TankTotals {

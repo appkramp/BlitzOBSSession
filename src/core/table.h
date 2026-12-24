@@ -77,4 +77,10 @@ QStringList orderedColumnIds(const Layout &layout, const QStringList &saved);
 // thousands separator, and a dash when the row has no battles.
 QString formatValue(double value, int decimals, const QString &suffix, const QLocale &locale);
 
+// A value column's cell for these counters: the text, and the number as shown.
+Cell valueCell(const Column &column, const Counters &counters, const QLocale &locale);
+
+// The locale the overlay writes its numbers in: "ru", "uk", or "en".
+QLocale overlayLocale(const QString &language);
+
 } // namespace bss

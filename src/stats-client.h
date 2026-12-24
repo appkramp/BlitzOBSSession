@@ -1,12 +1,13 @@
 #pragma once
 
-// The connection to the statistics server (docs/overlay-protocol.md) and the
-// sessions it fills: the key's own account, and every other account an
-// "account" source shows (protocol 2). One per OBS instance, on the Qt main
+// The connection to the statistics server (its docs/overlay.md) and the
+// sessions it fills: the key's own account, every other account an "account"
+// source shows, and the rating battles of either (protocol 2). One per OBS instance, on the Qt main
 // thread; every source reads from it.
 
 #include "config.h"
 #include "core/protocol.h"
+#include "core/rating.h"
 #include "core/session.h"
 
 #include <QElapsedTimer>
@@ -20,13 +21,15 @@ namespace bss {
 class WebSocket;
 
 // An account a source shows: the key's own (id 0, on the configured realm)
-// or another one by its Wargaming id and realm.
+// or another one by its Wargaming id and realm. Its regular battles, or its
+// rating ones.
 struct AccountRef {
 	qint64 id = 0;
 	QString realm;
+	bool rating = false;
 
 	bool isOwn() const { return id == 0; }
-	bool operator==(const AccountRef &o) const { return id == o.id && realm == o.realm; }
+	bool operator==(const AccountRef &o) const { return id == o.id && realm == o.realm && rating == o.rating; }
 };
 
 // One subscription and what it has brought.
@@ -39,11 +42,14 @@ struct Feed {
 		TooMany,          // over the key's limit of other accounts
 		RealmUnavailable, // the realm is not collected (or not the key's, for its own account)
 		Failed,           // another error; retried when the server says
-		Unsupported,      // the server speaks protocol 1: only the key's own account
+		Unsupported,      // an older server: no other accounts, or no rating battles
 	};
 
 	Status status = Status::Waiting;
-	Session session;
+	Session session; // regular battles
+	// Of a rating subscription, instead of the session.
+	RatingStanding standing;
+	RatingBattles ratingBattles;
 	QString nickname;
 	QString clanTag;
 	bool hasReading = true; // false: the server only began to collect it
@@ -78,10 +84,11 @@ public:
 	// a record back on its own).
 	void reload();
 
-	// The other accounts the sources show; subscribed and unsubscribed to
-	// match. The key's own account is always subscribed.
-	void setExtraAccounts(const QList<AccountRef> &accounts);
-	const QList<AccountRef> &extraAccounts() const { return extras_; }
+	// What the sources show besides the key's own regular battles, which are
+	// always subscribed: other accounts, and rating battles. Subscribed and
+	// unsubscribed to match.
+	void setWatched(const QList<AccountRef> &refs);
+	const QList<AccountRef> &watched() const { return watched_; }
 
 	State state() const { return state_; }
 	QString lastError() const { return lastError_; }
@@ -89,6 +96,8 @@ public:
 	QDateTime periodStart() const { return periodStart_; }
 	int protocolVersion() const { return version_; }
 	int maxExtraAccounts() const { return maxExtra_; }
+	// Whether the connected server has rating battles.
+	bool hasRating() const { return ratingMode_; }
 
 	// The key's own account, or another; null for one not asked for.
 	const Feed *feed(const AccountRef &ref) const;
@@ -102,7 +111,8 @@ signals:
 private:
 	static QString ownKey() { return QStringLiteral("own"); }
 	QString keyOf(const AccountRef &ref) const;
-	QString keyOf(qint64 accountId, const QString &realm) const;
+	QString keyOf(const protocol::Message &m) const;
+	bool sharesFeed(const AccountRef &ref, const QList<AccountRef> &others) const;
 
 	void connectNow();
 	void scheduleReconnect(int delayMs, State state = State::Waiting);
@@ -123,12 +133,13 @@ private:
 	State state_ = State::NoKey;
 	QString lastError_;
 	protocol::Account account_;
-	QList<AccountRef> extras_;
+	QList<AccountRef> watched_;
 	mutable QHash<QString, Feed> feeds_;
 	QDateTime periodStart_;
 	int version_ = protocol::kVersion;
 	bool fallingBack_ = false; // the next connection is protocol 1, once
 	int maxExtra_ = 0;
+	bool ratingMode_ = false;
 	bool connected_ = false;
 	bool stopped_ = false;
 	int attempt_ = 0;

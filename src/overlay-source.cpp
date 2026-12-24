@@ -10,7 +10,9 @@
 #include "plugin.h"
 
 #include "catalog-store.h"
+#include "core/rating.h"
 #include "core/table.h"
+#include "emblems.h"
 #include "render.h"
 #include "stats-client.h"
 #include "ui/columns-dialog.h"
@@ -29,6 +31,8 @@
 #include <algorithm>
 #include <cmath>
 #include <atomic>
+#include <cstring>
+#include <initializer_list>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -80,6 +84,25 @@ constexpr const char *kColumnSpacing = "column_spacing";
 constexpr const char *kRowSpacing = "row_spacing";
 constexpr const char *kTanksGroup = "tanks";
 
+// Which battles a source shows, and how the rating ones are drawn.
+constexpr const char *kStats = "stats";
+constexpr const char *kRatingLook = "rating_look";
+constexpr const char *kRatingIcon = "rating_icon";
+constexpr const char *kRatingPlace = "rating_place";
+constexpr const char *kRatingProgress = "rating_progress";
+constexpr const char *kRatingColumns = "rating_columns";
+constexpr const char *kCardWidth = "card_width";
+constexpr const char *kStripWidth = "strip_width";
+constexpr const char *kStripNickname = "strip_nickname";
+constexpr const char *kColorRating = "color_rating";
+constexpr const char *kColorUp = "color_rating_up";
+constexpr const char *kColorDown = "color_rating_down";
+constexpr const char *kColorRatingNickname = "color_rating_nickname";
+// Which part of the properties is open; of no meaning to the overlay.
+constexpr const char *kSection = "ui_section";
+// The rating among the columns whose colour depends on the value.
+constexpr const char *kRatingRangesId = "rating";
+
 QByteArray columnKey(const QString &id)
 {
 	return QByteArrayLiteral("col_") + id.toUtf8();
@@ -115,6 +138,13 @@ QList<ValueRange> columnRanges(const Column &c, obs_data_t *settings)
 QByteArray tankKey(int tankId)
 {
 	return QByteArrayLiteral("tank_") + QByteArray::number(tankId);
+}
+
+// The rating's figures, in the order they are shown.
+QStringList ratingColumns(obs_data_t *settings)
+{
+	return QString::fromUtf8(obs_data_get_string(settings, kRatingColumns))
+		.split(QLatin1Char(','), Qt::SkipEmptyParts);
 }
 
 // OBS colours are 0xAABBGGRR.
@@ -190,13 +220,11 @@ void nicknameDefaults(obs_data_t *settings)
 	obs_data_set_default_int(settings, kColorNickname, fromColor(QColor(255, 255, 255)));
 }
 
-void addNicknameGroup(obs_properties_t *props)
+void addNickname(obs_properties_t *props)
 {
-	obs_properties_t *group = obs_properties_create();
-	obs_properties_add_bool(group, kShowNickname, obs_module_text("Prop.ShowNickname"));
-	obs_properties_add_font(group, kNicknameFont, obs_module_text("Prop.NicknameFont"));
-	obs_properties_add_color_alpha(group, kColorNickname, obs_module_text("Prop.ColorNickname"));
-	obs_properties_add_group(props, "nickname", obs_module_text("Prop.Nickname"), OBS_GROUP_NORMAL, group);
+	obs_properties_add_bool(props, kShowNickname, obs_module_text("Prop.ShowNickname"));
+	obs_properties_add_font(props, kNicknameFont, obs_module_text("Prop.NicknameFont"));
+	obs_properties_add_color_alpha(props, kColorNickname, obs_module_text("Prop.ColorNickname"));
 }
 
 // The logo's settings, the same on a main source and on a copy.
@@ -239,20 +267,29 @@ Logo readLogo(obs_data_t *settings)
 	return l;
 }
 
-bool logoModified(obs_properties_t *props, obs_property_t *, obs_data_t *settings)
+// `open`: whether the logo's settings are on screen at all.
+void showLogoSettings(obs_properties_t *props, obs_data_t *settings, bool open)
 {
-	const bool show = obs_data_get_bool(settings, kLogoShow);
+	const bool show = open && obs_data_get_bool(settings, kLogoShow);
+	obs_property_set_visible(obs_properties_get(props, kLogoShow), open);
 	const bool sized = QString::fromUtf8(obs_data_get_string(settings, kLogoMode)) != QLatin1String("original");
 	for (const char *key : {kLogoPath, kLogoSide, kLogoAlign, kLogoMode, kLogoGap, kLogoOpacity})
 		obs_property_set_visible(obs_properties_get(props, key), show);
 	obs_property_set_visible(obs_properties_get(props, kLogoWidth), show && sized);
 	obs_property_set_visible(obs_properties_get(props, kLogoHeight), show && sized);
+}
+
+bool logoModified(obs_properties_t *props, obs_property_t *, obs_data_t *settings)
+{
+	// A copy has no sections: there the logo's settings are always open.
+	showLogoSettings(props, settings,
+			 !obs_properties_get(props, kSection) ||
+				 std::strcmp(obs_data_get_string(settings, kSection), "logo") == 0);
 	return true;
 }
 
-void addLogoGroup(obs_properties_t *props)
+void addLogo(obs_properties_t *g)
 {
-	obs_properties_t *g = obs_properties_create();
 	obs_property_t *show = obs_properties_add_bool(g, kLogoShow, obs_module_text("Logo.Show"));
 	obs_property_set_modified_callback(show, logoModified);
 	obs_properties_add_path(g, kLogoPath, obs_module_text("Logo.File"), OBS_PATH_FILE,
@@ -283,17 +320,44 @@ void addLogoGroup(obs_properties_t *props)
 	obs_property_t *gap = obs_properties_add_int(g, kLogoGap, obs_module_text("Logo.Gap"), 0, 500, 1);
 	obs_property_int_set_suffix(gap, " px");
 	obs_properties_add_int_slider(g, kLogoOpacity, obs_module_text("Logo.Opacity"), 0, 100, 1);
-	obs_properties_add_group(props, "logo", obs_module_text("Logo.Group"), OBS_GROUP_NORMAL, g);
 }
+
+enum class Stats { Regular, Rating, Auto };
+
+Stats readStats(obs_data_t *settings)
+{
+	const QString stats = QString::fromUtf8(obs_data_get_string(settings, kStats));
+	return stats == QLatin1String("rating") ? Stats::Rating
+	       : stats == QLatin1String("auto") ? Stats::Auto
+						: Stats::Regular;
+}
+
+Renderer::RatingLook readRatingLook(obs_data_t *settings)
+{
+	return QString::fromUtf8(obs_data_get_string(settings, kRatingLook)) == QLatin1String("strip")
+		       ? Renderer::RatingLook::Strip
+		       : Renderer::RatingLook::Card;
+}
+
+// All a main source is set up with, and its copies take from it.
+struct Look {
+	Stats stats = Stats::Regular;
+	TableOptions table;
+	Renderer::RatingLook ratingLook = Renderer::RatingLook::Card;
+	RatingOptions rating;
+	int ratingWidth = 0; // the least one, of that look
+	bool stripNickname = false;
+	Style style;
+};
 
 struct OverlaySource {
 	obs_source_t *source = nullptr;
 	bool isCopy = false;
 
 	std::mutex mu;
-	TableOptions options;
-	Style style;
-	// The nickname above the table: each source's own, a copy's too.
+	Look look;
+	// The nickname: each source's own, a copy's too. The font and the colour
+	// are the table's; the rating looks have their own.
 	struct {
 		bool show = true;
 		QFont font;
@@ -302,12 +366,19 @@ struct OverlaySource {
 	Logo logo;          // each source's own, a copy's too
 	AccountRef account; // a copy's account; the key's own for a main source
 	QString styleFrom;  // a copy: the uuid of the main source it looks like; empty for the first
-	QImage pending;
+	Rendered pending;
+	std::shared_ptr<const Emblem> pendingEmblem;
 	bool hasPending = false;
 
-	gs_texture_t *texture = nullptr; // graphics thread only
+	// Graphics thread only.
+	gs_texture_t *texture = nullptr;
+	gs_texture_t *emblemTexture = nullptr;
+	std::shared_ptr<const Emblem> emblem; // what emblemTexture holds
+	QRectF emblemRect;
+
 	std::atomic<uint32_t> cx{0}, cy{0};
-	std::atomic<uint32_t> tableCx{0}; // the table alone, without the logo
+	std::atomic<uint32_t> bodyCx{0};            // without the logo
+	std::atomic<const char *> widthKey{kWidth}; // the setting its width is kept in now
 };
 
 std::mutex g_registryMu;
@@ -350,8 +421,7 @@ void renderSource(OverlaySource &s)
 	if (!p || !p->renderer)
 		return;
 
-	TableOptions options;
-	Style style;
+	Look look;
 	bool showNickname = true;
 	QFont nicknameFont;
 	QColor nicknameColor;
@@ -360,8 +430,7 @@ void renderSource(OverlaySource &s)
 	QString styleFrom;
 	{
 		std::lock_guard<std::mutex> lock(s.mu);
-		options = s.options;
-		style = s.style;
+		look = s.look;
 		showNickname = s.nickname.show;
 		nicknameFont = s.nickname.font;
 		nicknameColor = s.nickname.color;
@@ -375,38 +444,73 @@ void renderSource(OverlaySource &s)
 		if (!main)
 			return;
 		std::lock_guard<std::mutex> lock(main->mu);
-		options = main->options;
-		style = main->style;
+		look = main->look;
 	}
+	Style &style = look.style;
 	style.captionFont = nicknameFont;
 	style.caption = nicknameColor;
 	style.logo = logo;
-	options.language = overlayLanguage();
 
-	static const Session empty;
-	const Feed *feed = p->client->feed(account);
-	const Session &session = feed ? feed->session : empty;
-	Table table = buildTable(p->layout, session, p->catalog->catalog(), options,
-				 [](const QString &key) { return overlayText(key); });
-	if (showNickname) {
-		QString nickname = feed ? feed->nickname : QString();
-		QString clanTag = feed ? feed->clanTag : QString();
-		if (account.isOwn() && nickname.isEmpty()) {
-			nickname = p->client->account().nickname;
-			clanTag = p->client->account().clanTag;
-		}
-		if (nickname.isEmpty() && !account.isOwn())
-			nickname = QStringLiteral("#%1").arg(account.id);
-		table.caption = nicknameCaption(nickname, clanTag);
+	const Feed *regular = p->client->feed(account);
+	AccountRef ratingRef = account;
+	ratingRef.rating = true;
+	const Feed *rated = look.stats == Stats::Regular ? nullptr : p->client->feed(ratingRef);
+
+	bool rating = look.stats == Stats::Rating;
+	if (look.stats == Stats::Auto && rated) {
+		// The battles last fought; the regular ones until there is any.
+		const QDateTime last = rated->ratingBattles.summary(rated->standing.season).lastBattle;
+		rating = last.isValid() &&
+			 (!regular || !regular->session.lastBattle().isValid() || last > regular->session.lastBattle());
 	}
-	int tableWidth = 0;
-	QImage image = p->renderer->render(table, style, &tableWidth);
+
+	QString nickname;
+	const Feed *feed = rating ? rated : regular;
+	if (feed && !feed->nickname.isEmpty())
+		nickname = nicknameCaption(feed->nickname, feed->clanTag);
+	else if (account.isOwn())
+		nickname = nicknameCaption(p->client->account().nickname, p->client->account().clanTag);
+	else
+		nickname = QStringLiteral("#%1").arg(account.id);
+
+	const auto translate = [](const QString &key) {
+		return overlayText(key);
+	};
+	Rendered rendered;
+	std::shared_ptr<const Emblem> emblem;
+	const char *widthKey = kWidth;
+	if (rating) {
+		static const Feed nothing;
+		const Feed &f = rated ? *rated : nothing;
+		look.rating.language = overlayLanguage();
+		RatingCard card = buildRatingCard(p->layout, f.standing, f.ratingBattles, look.rating, translate);
+		const bool strip = look.ratingLook == Renderer::RatingLook::Strip;
+		// A strip is short of room: a main source asks for the nickname there
+		// apart. A copy shows another player, so its own setting decides.
+		if (strip && !s.isCopy ? look.stripNickname : showNickname)
+			card.nickname = nickname;
+		style.minWidth = look.ratingWidth;
+		widthKey = strip ? kStripWidth : kCardWidth;
+		rendered = p->renderer->render(card, look.ratingLook, style);
+		if (!rendered.emblem.isEmpty())
+			emblem = p->emblems->get(card.league, qRound(rendered.emblem.width()), style.opacity);
+	} else {
+		static const Session empty;
+		look.table.language = overlayLanguage();
+		Table table = buildTable(p->layout, regular ? regular->session : empty, p->catalog->catalog(),
+					 look.table, translate);
+		if (showNickname)
+			table.caption = nickname;
+		rendered = p->renderer->render(table, style);
+	}
 
 	std::lock_guard<std::mutex> lock(s.mu);
-	s.cx = static_cast<uint32_t>(image.width());
-	s.cy = static_cast<uint32_t>(image.height());
-	s.tableCx = static_cast<uint32_t>(tableWidth);
-	s.pending = std::move(image);
+	s.cx = static_cast<uint32_t>(rendered.image.width());
+	s.cy = static_cast<uint32_t>(rendered.image.height());
+	s.bodyCx = static_cast<uint32_t>(rendered.bodyWidth);
+	s.widthKey = widthKey;
+	s.pending = std::move(rendered);
+	s.pendingEmblem = std::move(emblem);
 	s.hasPending = true;
 }
 
@@ -447,6 +551,11 @@ void readSettings(OverlaySource &s, obs_data_t *settings)
 			o.selectedTanks.insert(name.mid(5).toInt());
 	}
 
+	RatingOptions ro;
+	ro.columns = ratingColumns(settings);
+	ro.showPlace = obs_data_get_bool(settings, kRatingPlace);
+	ro.showProgress = obs_data_get_bool(settings, kRatingProgress);
+
 	Style st;
 	st.font = readFont(settings, kFont);
 
@@ -475,17 +584,35 @@ void readSettings(OverlaySource &s, obs_data_t *settings)
 	st.columnSpacing = static_cast<int>(obs_data_get_int(settings, kColumnSpacing));
 	st.rowSpacing = static_cast<int>(obs_data_get_int(settings, kRowSpacing));
 
+	st.rating.icon = obs_data_get_bool(settings, kRatingIcon);
+	st.rating.value = toColor(obs_data_get_int(settings, kColorRating));
+	st.rating.ranges = parseRanges(QString::fromUtf8(obs_data_get_string(settings, rangesKey(kRatingRangesId))));
+	st.rating.up = toColor(obs_data_get_int(settings, kColorUp));
+	st.rating.down = toColor(obs_data_get_int(settings, kColorDown));
+	st.rating.nickname = toColor(obs_data_get_int(settings, kColorRatingNickname));
+
+	Look look;
+	look.stats = readStats(settings);
+	look.table = o;
+	look.ratingLook = readRatingLook(settings);
+	look.rating = ro;
+	look.ratingWidth = static_cast<int>(
+		obs_data_get_int(settings, look.ratingLook == Renderer::RatingLook::Strip ? kStripWidth : kCardWidth));
+	look.stripNickname = obs_data_get_bool(settings, kStripNickname);
+	look.style = st;
+
 	std::lock_guard<std::mutex> lock(s.mu);
-	s.options = o;
-	s.style = st;
+	s.look = look;
 	s.nickname.show = obs_data_get_bool(settings, kShowNickname);
 	s.nickname.font = readFont(settings, kNicknameFont);
 	s.nickname.color = toColor(obs_data_get_int(settings, kColorNickname));
 	s.logo = readLogo(settings);
 }
 
-// The accounts the copies show go to the client, which subscribes to them.
-void syncExtraAccounts()
+// What the sources show beyond the key's own regular battles goes to the
+// client, which subscribes to it: the copies' accounts, and rating battles
+// where a source shows them.
+void syncWatched()
 {
 	if (!QCoreApplication::instance())
 		return;
@@ -495,14 +622,32 @@ void syncExtraAccounts()
 			Plugin *p = plugin();
 			if (!p)
 				return;
-			QList<AccountRef> accounts;
+			QList<AccountRef> refs;
 			for (const auto &s : allSources()) {
-				if (!s->isCopy)
-					continue;
-				std::lock_guard<std::mutex> lock(s->mu);
-				accounts.append(s->account);
+				AccountRef account;
+				QString styleFrom;
+				Stats stats = Stats::Regular;
+				{
+					std::lock_guard<std::mutex> lock(s->mu);
+					account = s->account;
+					styleFrom = s->styleFrom;
+					stats = s->look.stats;
+				}
+				if (s->isCopy) {
+					const auto main = mainFor(styleFrom);
+					if (!main || account.isOwn())
+						continue;
+					std::lock_guard<std::mutex> lock(main->mu);
+					stats = main->look.stats;
+				}
+				if (stats != Stats::Rating)
+					refs.append(account);
+				if (stats != Stats::Regular) {
+					account.rating = true;
+					refs.append(account);
+				}
 			}
-			p->client->setExtraAccounts(accounts);
+			p->client->setWatched(refs);
 		},
 		Qt::QueuedConnection);
 }
@@ -538,6 +683,38 @@ const char *getName(void *)
 	return obs_module_text("BlitzSessionStats");
 }
 
+// Runs a dialog opened from a source's properties.
+std::atomic<int> g_dialogs{0};
+
+bool runDialog(QDialog &dialog)
+{
+	++g_dialogs;
+	const bool accepted = dialog.exec() == QDialog::Accepted;
+	--g_dialogs;
+	return accepted;
+}
+
+// Regular battles to rating ones and back, for a hotkey. From "by the last
+// battle" it goes to what is not on screen.
+void switchStats(void *data, obs_hotkey_id, obs_hotkey_t *, bool pressed)
+{
+	if (!pressed)
+		return;
+	auto *source = static_cast<obs_source_t *>(data);
+	bool rating = false;
+	for (const auto &s : allSources())
+		if (s->source == source)
+			rating = s->widthKey.load() != kWidth;
+	obs_data_t *settings = obs_source_get_settings(source);
+	obs_data_set_string(settings, kStats, rating ? "regular" : "rating");
+	obs_source_update(source, settings);
+	obs_data_release(settings);
+	// A properties window open meanwhile; not under a dialog opened from it,
+	// which still needs those properties.
+	if (g_dialogs.load() == 0)
+		obs_source_update_properties(source);
+}
+
 void *create(obs_data_t *settings, obs_source_t *source)
 {
 	auto s = std::make_shared<OverlaySource>();
@@ -547,6 +724,9 @@ void *create(obs_data_t *settings, obs_source_t *source)
 		std::lock_guard<std::mutex> lock(g_registryMu);
 		g_registry.push_back(s);
 	}
+	obs_hotkey_register_source(source, "blitz_session_stats.switch", obs_module_text("Hotkey.Switch"), switchStats,
+				   source);
+	syncWatched();
 	requestRender(s);
 	return new std::shared_ptr<OverlaySource>(std::move(s));
 }
@@ -564,15 +744,15 @@ void destroy(void *data)
 						}),
 				 g_registry.end());
 	}
-	if (s->texture) {
+	if (s->texture || s->emblemTexture) {
 		obs_enter_graphics();
 		gs_texture_destroy(s->texture);
+		gs_texture_destroy(s->emblemTexture);
 		obs_leave_graphics();
-		s->texture = nullptr;
+		s->texture = s->emblemTexture = nullptr;
 	}
-	if (s->isCopy)
-		syncExtraAccounts();
-	else
+	syncWatched();
+	if (!s->isCopy)
 		requestRenderAll(); // copies that looked like it find another
 }
 
@@ -580,6 +760,7 @@ void update(void *data, obs_data_t *settings)
 {
 	auto &s = *holder(data);
 	readSettings(*s, settings);
+	syncWatched();
 	requestRenderAll(); // the copies look like it
 }
 
@@ -594,6 +775,21 @@ void getDefaults(obs_data_t *settings)
 	obs_data_set_default_bool(settings, kShowHeader, true);
 	obs_data_set_default_string(settings, kHeaderPlace, "top");
 	obs_data_set_default_bool(settings, kShowTotal, true);
+	const RatingStyle rating;
+	obs_data_set_default_string(settings, kSection, "content");
+	obs_data_set_default_string(settings, kStats, "regular");
+	obs_data_set_default_string(settings, kRatingLook, "card");
+	obs_data_set_default_bool(settings, kRatingIcon, true);
+	obs_data_set_default_bool(settings, kRatingPlace, true);
+	obs_data_set_default_bool(settings, kRatingProgress, true);
+	obs_data_set_default_string(settings, kRatingColumns, "battles,winrate,damage");
+	obs_data_set_default_int(settings, kCardWidth, 0);
+	obs_data_set_default_int(settings, kStripWidth, 0);
+	obs_data_set_default_bool(settings, kStripNickname, false);
+	obs_data_set_default_int(settings, kColorRating, fromColor(rating.value));
+	obs_data_set_default_int(settings, kColorUp, fromColor(rating.up));
+	obs_data_set_default_int(settings, kColorDown, fromColor(rating.down));
+	obs_data_set_default_int(settings, kColorRatingNickname, fromColor(rating.nickname));
 	nicknameDefaults(settings);
 	logoDefaults(settings);
 	if (Plugin *p = plugin()) {
@@ -631,28 +827,158 @@ void getDefaults(obs_data_t *settings)
 	obs_data_set_default_int(settings, kRowSpacing, st.rowSpacing);
 }
 
-bool layoutModified(obs_properties_t *props, obs_property_t *, obs_data_t *settings)
+// A button's text: what it sets, and what is chosen now.
+QByteArray columnsButton(const char *label, const QStringList &ids)
 {
-	const QString rows = QString::fromUtf8(obs_data_get_string(settings, kRows));
-	const bool totals = rows == QLatin1String("totals");
-	const bool sorted = *obs_data_get_string(settings, kSortBy) != '\0';
-	obs_property_set_visible(obs_properties_get(props, kTanksGroup), rows == QLatin1String("selected"));
-	obs_property_set_visible(obs_properties_get(props, kSortBy), !totals);
-	obs_property_set_visible(obs_properties_get(props, kSortDir), !totals && sorted);
-	obs_property_set_visible(obs_properties_get(props, kMaxRows), !totals);
-	obs_property_set_visible(obs_properties_get(props, kShowTotal), !totals);
-	obs_property_set_visible(obs_properties_get(props, kHeaderPlace), obs_data_get_bool(settings, kShowHeader));
+	QStringList names;
+	if (Plugin *p = plugin())
+		for (const QString &id : ids)
+			for (const Column &c : p->layout.columns())
+				if (c.id == id)
+					names.append(columnLabel(c));
+	QString list = names.isEmpty() ? QStringLiteral("—") : names.join(QStringLiteral(" · "));
+	if (list.size() > 60)
+		list = list.left(59).trimmed() + QStringLiteral("…");
+	return uiText(label).arg(list).toUtf8();
+}
+
+QStringList tableColumns(obs_data_t *settings)
+{
+	QStringList ids;
+	if (Plugin *p = plugin())
+		for (const QString &id : columnOrder(p->layout, settings))
+			if (obs_data_get_bool(settings, columnKey(id).constData()))
+				ids.append(id);
+	return ids;
+}
+
+bool connectionFine()
+{
+	Plugin *p = plugin();
+	const auto state = p ? p->client->state() : StatsClient::State::NoKey;
+	return state == StatsClient::State::Live || state == StatsClient::State::Loading ||
+	       state == StatsClient::State::Connecting;
+}
+
+// The sections there are for the statistics chosen. Both kinds of battles have
+// what they show set apart.
+void fillSections(obs_property_t *list, Stats stats)
+{
+	obs_property_list_clear(list);
+	const bool both = stats == Stats::Auto;
+	const auto add = [list](const char *text, const char *value) {
+		obs_property_list_add_string(list, obs_module_text(text), value);
+	};
+	if (stats != Stats::Rating)
+		add(both ? "Section.ContentTable" : "Section.Content", "content");
+	if (stats != Stats::Regular)
+		add(both ? "Section.ContentRating" : "Section.Content", "rating");
+	add("Section.Look", "look");
+	add("Section.Colors", "colors");
+	add("Section.Sizes", "sizes");
+	add("Section.Nickname", "nickname");
+	add("Section.Logo", "logo");
+	add("Section.Connection", "connection");
+}
+
+// The properties are one section at a time, and in it only what the chosen
+// statistics and look use.
+bool viewModified(obs_properties_t *props, obs_property_t *, obs_data_t *settings)
+{
+	const Stats stats = readStats(settings);
+	const bool table = stats != Stats::Rating;
+	const bool rating = stats != Stats::Regular;
+	const bool strip = rating && readRatingLook(settings) == Renderer::RatingLook::Strip;
+	const bool card = rating && !strip;
+
+	QByteArray section = obs_data_get_string(settings, kSection);
+	if ((section == "content" && !table) || (section == "rating" && !rating)) {
+		section = table ? "content" : "rating";
+		obs_data_set_string(settings, kSection, section.constData());
+	}
+	fillSections(obs_properties_get(props, kSection), stats);
+
+	const auto show = [props](const char *name, bool visible) {
+		obs_property_set_visible(obs_properties_get(props, name), visible);
+	};
+	const auto is = [settings](const char *key, const char *value) {
+		return std::strcmp(obs_data_get_string(settings, key), value) == 0;
+	};
+	show(kRatingLook, rating);
+
+	bool open = section == "content";
+	const bool totals = is(kRows, "totals");
+	show("columns_edit", open);
+	show(kRows, open);
+	show(kTanksGroup, open && is(kRows, "selected"));
+	show(kSortBy, open && !totals);
+	show(kSortDir, open && !totals && !is(kSortBy, ""));
+	show(kMaxRows, open && !totals);
+	show(kShowTotal, open && !totals);
+	show(kShowHeader, open);
+	show(kHeaderPlace, open && obs_data_get_bool(settings, kShowHeader));
+
+	open = section == "rating";
+	Plugin *p = plugin();
+	show("rating_unsupported",
+	     open && p && p->client->state() == StatsClient::State::Live && !p->client->hasRating());
+	show("rating_columns_edit", open);
+	show(kRatingIcon, open);
+	show(kRatingPlace, open);
+	show(kRatingProgress, open && card);
+
+	open = section == "look";
+	for (const char *key : {kFont, kBlockColor, kBlockOpacity, kBorderColor, kBorderWidth, kCornerRadius, kOpacity})
+		show(key, open);
+
+	open = section == "colors";
+	show("ranges_edit", open);
+	show(kColorHeader, open);
+	show(kColorTotal, open && table);
+	show(kColorUp, open && rating);
+	show(kColorDown, open && rating);
+
+	open = section == "sizes";
+	show(kWidth, open && table);
+	show(kCardWidth, open && card);
+	show(kStripWidth, open && strip);
+	show(kPaddingX, open);
+	show(kPaddingY, open);
+	show(kColumnSpacing, open && table);
+	show(kRowSpacing, open && table);
+
+	open = section == "nickname";
+	show(kShowNickname, open && (table || card));
+	show(kStripNickname, open && strip);
+	show(kNicknameFont, open && table);
+	show(kColorNickname, open && table);
+	show(kColorRatingNickname, open && rating);
+
+	showLogoSettings(props, settings, section == "logo");
+
+	// Trouble with the connection is told whatever is open.
+	open = section == "connection";
+	show("connection_state", open || !connectionFine());
+	show("connection", open || !connectionFine());
+
+	obs_property_set_description(obs_properties_get(props, "columns_edit"),
+				     columnsButton("Prop.ColumnsEdit", tableColumns(settings)).constData());
+	obs_property_set_description(obs_properties_get(props, "rating_columns_edit"),
+				     columnsButton("Rating.ColumnsEdit", ratingColumns(settings)).constData());
 	return true;
 }
 
-void addVersion(obs_properties_t *props)
+// What the connection is doing, in a line, and the window that sets it up.
+void addConnection(obs_properties_t *props)
 {
-	const QString text = uiText("Prop.Version").arg(QString::fromUtf8(PLUGIN_VERSION));
-	obs_properties_add_text(props, "version", text.toUtf8().constData(), OBS_TEXT_INFO);
-}
-
-void addConnectionButton(obs_properties_t *props)
-{
+	const bool fine = connectionFine();
+	QString text = connectionSummary();
+	if (fine)
+		text += QStringLiteral(" · ") + uiText("Prop.Version").arg(QString::fromUtf8(PLUGIN_VERSION));
+	obs_property_t *info =
+		obs_properties_add_text(props, "connection_state", text.toUtf8().constData(), OBS_TEXT_INFO);
+	if (!fine)
+		obs_property_text_set_info_type(info, OBS_TEXT_INFO_WARNING);
 	obs_properties_add_button2(
 		props, "connection", obs_module_text("Prop.Connection"),
 		[](obs_properties_t *, obs_property_t *, void *) {
@@ -663,7 +989,7 @@ void addConnectionButton(obs_properties_t *props)
 }
 
 // The "Columns…" button: which columns, in what order.
-bool editColumns(obs_properties_t *, obs_property_t *, void *priv)
+bool editColumns(obs_properties_t *props, obs_property_t *, void *priv)
 {
 	auto *source = static_cast<obs_source_t *>(priv);
 	Plugin *p = plugin();
@@ -679,8 +1005,8 @@ bool editColumns(obs_properties_t *, obs_property_t *, void *priv)
 					{id, columnLabel(c), obs_data_get_bool(settings, columnKey(id).constData())});
 	}
 
-	ColumnsDialog dialog(items, QApplication::activeWindow());
-	const bool accepted = dialog.exec() == QDialog::Accepted;
+	ColumnsDialog dialog(uiText("Columns.Title"), items, QApplication::activeWindow());
+	const bool accepted = runDialog(dialog);
 	if (accepted) {
 		QStringList order;
 		for (const ColumnsDialog::Item &it : dialog.items()) {
@@ -689,12 +1015,50 @@ bool editColumns(obs_properties_t *, obs_property_t *, void *priv)
 		}
 		obs_data_set_string(settings, kColumnOrder, order.join(QLatin1Char(',')).toUtf8().constData());
 		obs_source_update(source, settings);
+		viewModified(props, nullptr, settings);
 	}
 	obs_data_release(settings);
 	return accepted;
 }
 
-// The "Colour by value…" button.
+// The same for the rating's figures: the shown ones first, in their order.
+bool editRatingColumns(obs_properties_t *props, obs_property_t *, void *priv)
+{
+	auto *source = static_cast<obs_source_t *>(priv);
+	Plugin *p = plugin();
+	if (!source || !p)
+		return false;
+
+	obs_data_t *settings = obs_source_get_settings(source);
+	const QStringList shown = ratingColumns(settings);
+	QList<ColumnsDialog::Item> items;
+	for (const QString &id : orderedColumnIds(p->layout, shown))
+		for (const Column &c : p->layout.columns())
+			if (c.id == id && c.kind == Column::Kind::Value)
+				items.append({id, columnLabel(c), shown.contains(id)});
+
+	ColumnsDialog dialog(uiText("Columns.Figures"), items, QApplication::activeWindow());
+	const bool accepted = runDialog(dialog);
+	if (accepted) {
+		QStringList ids;
+		for (const ColumnsDialog::Item &it : dialog.items())
+			if (it.visible)
+				ids.append(it.id);
+		obs_data_set_string(settings, kRatingColumns, ids.join(QLatin1Char(',')).toUtf8().constData());
+		obs_source_update(source, settings);
+		viewModified(props, nullptr, settings);
+	}
+	obs_data_release(settings);
+	return accepted;
+}
+
+// Bands as the leagues have them, for the rating's number.
+QList<ValueRange> leagueRanges()
+{
+	return parseRanges(QStringLiteral("-:#d0a070;3000:#ffd24a;4000:#e6dcb8;5000:#c88bff"));
+}
+
+// The "Colours of the values…" button: every figure shown, the rating first.
 bool editRanges(obs_properties_t *, obs_property_t *, void *priv)
 {
 	auto *source = static_cast<obs_source_t *>(priv);
@@ -703,49 +1067,115 @@ bool editRanges(obs_properties_t *, obs_property_t *, void *priv)
 		return false;
 
 	obs_data_t *settings = obs_source_get_settings(source);
+	const Stats stats = readStats(settings);
+	QStringList shown = stats == Stats::Rating ? QStringList() : tableColumns(settings);
+	if (stats != Stats::Regular)
+		for (const QString &id : ratingColumns(settings))
+			if (!shown.contains(id))
+				shown.append(id);
+
 	QList<RangesDialog::ColumnInfo> columns;
 	QString selected;
-	for (const QString &id : columnOrder(p->layout, settings)) {
+	if (stats != Stats::Regular) {
+		RangesDialog::ColumnInfo rating;
+		rating.id = QString::fromLatin1(kRatingRangesId);
+		rating.label = uiText("Rating.Value");
+		rating.color = toColor(obs_data_get_int(settings, kColorRating));
+		rating.defaultColor = toColor(obs_data_get_default_int(settings, kColorRating));
+		rating.byValue = true;
+		rating.ranges = parseRanges(
+			QString::fromUtf8(obs_data_get_string(settings, rangesKey(kRatingRangesId).constData())));
+		rating.firstFrom = 3000;
+		rating.step = 1000;
+		rating.preset = leagueRanges();
+		rating.presetLabel = uiText("Ranges.Leagues");
+		columns.append(rating);
+		selected = rating.id;
+	}
+	for (const QString &id : shown) {
 		for (const Column &c : p->layout.columns()) {
-			if (c.id != id || c.kind != Column::Kind::Value)
+			if (c.id != id || c.kind == Column::Kind::ClassIcon)
 				continue;
-			columns.append(
-				{c.id, columnLabel(c), c.decimals, c.suffix, c.ranges, columnRanges(c, settings)});
+			RangesDialog::ColumnInfo info;
+			info.id = c.id;
+			info.label = columnLabel(c);
+			info.color = toColor(obs_data_get_int(settings, colorKey(c.id).constData()));
+			info.defaultColor = defaultColumnColor(c);
+			info.byValue = c.kind == Column::Kind::Value;
+			info.decimals = c.decimals;
+			info.suffix = c.suffix;
+			info.defaults = c.ranges;
+			info.ranges = columnRanges(c, settings);
+			columns.append(info);
 			if (selected.isEmpty() && !c.ranges.isEmpty())
 				selected = c.id;
 		}
 	}
 
 	RangesDialog dialog(columns, selected, QApplication::activeWindow());
-	const bool accepted = dialog.exec() == QDialog::Accepted;
-	if (accepted) {
-		const auto edited = dialog.edited();
-		for (auto it = edited.begin(); it != edited.end(); ++it)
-			obs_data_set_string(settings, rangesKey(it.key()).constData(),
-					    formatRanges(it.value()).toUtf8().constData());
-		for (const QString &id : dialog.resetToDefault())
-			obs_data_unset_user_value(settings, rangesKey(id).constData());
+	if (runDialog(dialog)) {
+		for (qsizetype i = 0; i < columns.size(); ++i) {
+			const RangesDialog::ColumnInfo &was = columns[i];
+			const RangesDialog::ColumnInfo &now = dialog.columns()[i];
+			const bool isRating = was.id == QLatin1String(kRatingRangesId);
+			if (now.color != was.color)
+				obs_data_set_int(settings, isRating ? kColorRating : colorKey(was.id).constData(),
+						 fromColor(now.color));
+			if (now.ranges == was.ranges)
+				continue;
+			// The template's own are left to the template.
+			if (now.ranges == now.defaults)
+				obs_data_unset_user_value(settings, rangesKey(was.id).constData());
+			else
+				obs_data_set_string(settings, rangesKey(was.id).constData(),
+						    formatRanges(now.ranges).toUtf8().constData());
+		}
 		obs_source_update(source, settings);
 	}
 	obs_data_release(settings);
 	return false;
 }
 
-obs_properties_t *getProperties(void *data)
+obs_property_t *addList(obs_properties_t *props, const char *key, const char *label,
+			const std::initializer_list<std::pair<const char *, const char *>> &items)
 {
-	obs_source_t *source = data ? (*holder(data))->source : nullptr;
-	obs_properties_t *props = obs_properties_create();
-	Plugin *p = plugin();
-
-	addVersion(props);
-	addConnectionButton(props);
-
-	obs_property_t *rows = obs_properties_add_list(props, kRows, obs_module_text("Prop.Rows"), OBS_COMBO_TYPE_LIST,
+	obs_property_t *list = obs_properties_add_list(props, key, obs_module_text(label), OBS_COMBO_TYPE_LIST,
 						       OBS_COMBO_FORMAT_STRING);
-	obs_property_list_add_string(rows, obs_module_text("Rows.All"), "all");
-	obs_property_list_add_string(rows, obs_module_text("Rows.Selected"), "selected");
-	obs_property_list_add_string(rows, obs_module_text("Rows.Totals"), "totals");
-	obs_property_set_modified_callback(rows, layoutModified);
+	for (const auto &[text, value] : items)
+		obs_property_list_add_string(list, obs_module_text(text), value);
+	return list;
+}
+
+obs_property_t *addPixels(obs_properties_t *props, const char *key, const char *label, int max, int step = 1)
+{
+	obs_property_t *p = obs_properties_add_int(props, key, obs_module_text(label), 0, max, step);
+	obs_property_int_set_suffix(p, " px");
+	return p;
+}
+
+// What the source shows of the regular battles.
+void addTableContent(obs_properties_t *g, obs_source_t *source)
+{
+	Plugin *p = plugin();
+	obs_properties_add_button2(g, "columns_edit", "", editColumns, source);
+	obs_property_t *rows = addList(g, kRows, "Prop.Rows",
+				       {{"Rows.All", "all"}, {"Rows.Selected", "selected"}, {"Rows.Totals", "totals"}});
+	obs_property_set_modified_callback(rows, viewModified);
+
+	obs_property_t *sortBy = addList(g, kSortBy, "Prop.Sort", {{"Sort.Last", ""}});
+	if (p) {
+		for (const Column &c : p->layout.columns())
+			obs_property_list_add_string(sortBy, columnLabel(c).toUtf8().constData(),
+						     c.id.toUtf8().constData());
+	}
+	obs_property_set_modified_callback(sortBy, viewModified);
+	addList(g, kSortDir, "Prop.SortDir", {{"SortDir.Desc", "desc"}, {"SortDir.Asc", "asc"}});
+	obs_properties_add_int(g, kMaxRows, obs_module_text("Prop.MaxRows"), 0, 100, 1);
+
+	obs_property_t *showHeader = obs_properties_add_bool(g, kShowHeader, obs_module_text("Prop.ShowHeader"));
+	obs_property_set_modified_callback(showHeader, viewModified);
+	addList(g, kHeaderPlace, "Prop.HeaderPlace", {{"HeaderPlace.Top", "top"}, {"HeaderPlace.Inside", "inside"}});
+	obs_properties_add_bool(g, kShowTotal, obs_module_text("Prop.ShowTotal"));
 
 	// The vehicles of the current session: the streamer picks from what is
 	// actually being played.
@@ -764,95 +1194,78 @@ obs_properties_t *getProperties(void *data)
 	obs_properties_add_button2(
 		tanks, "tanks_refresh", obs_module_text("Prop.RefreshTanks"),
 		[](obs_properties_t *, obs_property_t *, void *) { return true; }, nullptr);
-	obs_properties_add_group(props, kTanksGroup, obs_module_text("Prop.Tanks"), OBS_GROUP_NORMAL, tanks);
+	obs_properties_add_group(g, kTanksGroup, obs_module_text("Prop.Tanks"), OBS_GROUP_NORMAL, tanks);
+}
 
-	obs_property_t *sortBy = obs_properties_add_list(props, kSortBy, obs_module_text("Prop.Sort"),
-							 OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
-	obs_property_list_add_string(sortBy, obs_module_text("Sort.Last"), "");
-	if (p) {
-		for (const Column &c : p->layout.columns())
-			obs_property_list_add_string(sortBy, columnLabel(c).toUtf8().constData(),
-						     c.id.toUtf8().constData());
-	}
-	obs_property_set_modified_callback(sortBy, layoutModified);
-	obs_property_t *sortDir = obs_properties_add_list(props, kSortDir, obs_module_text("Prop.SortDir"),
-							  OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
-	obs_property_list_add_string(sortDir, obs_module_text("SortDir.Desc"), "desc");
-	obs_property_list_add_string(sortDir, obs_module_text("SortDir.Asc"), "asc");
+// And of the rating ones.
+void addRatingContent(obs_properties_t *g, obs_source_t *source)
+{
+	obs_property_t *old =
+		obs_properties_add_text(g, "rating_unsupported", obs_module_text("Rating.Unsupported"), OBS_TEXT_INFO);
+	obs_property_text_set_info_type(old, OBS_TEXT_INFO_WARNING);
+	obs_properties_add_button2(g, "rating_columns_edit", "", editRatingColumns, source);
+	obs_properties_add_bool(g, kRatingIcon, obs_module_text("Rating.ShowIcon"));
+	obs_properties_add_bool(g, kRatingPlace, obs_module_text("Rating.ShowPlace"));
+	obs_properties_add_bool(g, kRatingProgress, obs_module_text("Rating.ShowProgress"));
+}
 
-	obs_property_t *width = obs_properties_add_int(props, kWidth, obs_module_text("Prop.Width"), 0, 4000, 10);
-	obs_property_int_set_suffix(width, " px");
-	obs_property_set_long_description(width, obs_module_text("Prop.WidthHint"));
-	obs_properties_add_int(props, kMaxRows, obs_module_text("Prop.MaxRows"), 0, 100, 1);
-	obs_property_t *showHeader = obs_properties_add_bool(props, kShowHeader, obs_module_text("Prop.ShowHeader"));
-	obs_property_set_modified_callback(showHeader, layoutModified);
-	obs_property_t *place = obs_properties_add_list(props, kHeaderPlace, obs_module_text("Prop.HeaderPlace"),
-							OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
-	obs_property_list_add_string(place, obs_module_text("HeaderPlace.Top"), "top");
-	obs_property_list_add_string(place, obs_module_text("HeaderPlace.Inside"), "inside");
-	obs_properties_add_bool(props, kShowTotal, obs_module_text("Prop.ShowTotal"));
+obs_properties_t *getProperties(void *data)
+{
+	obs_source_t *source = data ? (*holder(data))->source : nullptr;
+	obs_properties_t *props = obs_properties_create();
 
-	// The columns shown, in order, and the button that changes them.
-	obs_properties_t *columns = obs_properties_create();
-	if (p && source) {
+	obs_property_t *stats =
+		addList(props, kStats, "Prop.Stats",
+			{{"Stats.Regular", "regular"}, {"Stats.Rating", "rating"}, {"Stats.Auto", "auto"}});
+	obs_property_set_modified_callback(stats, viewModified);
+	obs_property_set_long_description(stats, obs_module_text("Prop.StatsHint"));
+	obs_property_t *look = addList(props, kRatingLook, "Prop.RatingLook",
+				       {{"RatingLook.Card", "card"}, {"RatingLook.Strip", "strip"}});
+	obs_property_set_modified_callback(look, viewModified);
+	obs_property_t *section = addList(props, kSection, "Prop.Section", {});
+	fillSections(section, Stats::Regular);
+	obs_property_set_modified_callback(section, viewModified);
+
+	addConnection(props);
+	addTableContent(props, source);
+	addRatingContent(props, source);
+
+	// The font, and the block every data row — or the whole card — sits in.
+	obs_properties_add_font(props, kFont, obs_module_text("Prop.Font"));
+	obs_properties_add_color(props, kBlockColor, obs_module_text("Prop.BlockColor"));
+	obs_properties_add_int_slider(props, kBlockOpacity, obs_module_text("Prop.BlockOpacity"), 0, 100, 1);
+	obs_properties_add_color_alpha(props, kBorderColor, obs_module_text("Prop.BorderColor"));
+	addPixels(props, kBorderWidth, "Prop.BorderWidth", 20);
+	addPixels(props, kCornerRadius, "Prop.CornerRadius", 100);
+	obs_properties_add_int_slider(props, kOpacity, obs_module_text("Prop.Opacity"), 0, 100, 1);
+
+	obs_properties_add_button2(props, "ranges_edit", obs_module_text("Prop.RangesEdit"), editRanges, source);
+	obs_properties_add_color_alpha(props, kColorUp, obs_module_text("Rating.Up"));
+	obs_properties_add_color_alpha(props, kColorDown, obs_module_text("Rating.Down"));
+	obs_properties_add_color_alpha(props, kColorHeader, obs_module_text("Prop.ColorHeader"));
+	obs_property_set_long_description(obs_properties_add_color_alpha(props, kColorTotal,
+									 obs_module_text("Prop.ColorTotal")),
+					  obs_module_text("Prop.ColorTotalHint"));
+
+	for (const auto &[key, label] : {std::pair{kWidth, "Prop.Width"}, std::pair{kCardWidth, "Rating.CardWidth"},
+					 std::pair{kStripWidth, "Rating.StripWidth"}})
+		obs_property_set_long_description(addPixels(props, key, label, 4000, 10),
+						  obs_module_text("Prop.WidthHint"));
+	addPixels(props, kPaddingX, "Prop.PaddingX", 200);
+	addPixels(props, kPaddingY, "Prop.PaddingY", 200);
+	addPixels(props, kColumnSpacing, "Prop.ColumnSpacing", 200);
+	addPixels(props, kRowSpacing, "Prop.RowSpacing", 200);
+
+	addNickname(props);
+	obs_properties_add_bool(props, kStripNickname, obs_module_text("Rating.StripNickname"));
+	obs_properties_add_color_alpha(props, kColorRatingNickname, obs_module_text("Rating.ColorNickname"));
+	addLogo(props);
+
+	if (source) {
 		obs_data_t *settings = obs_source_get_settings(source);
-		QStringList shown;
-		for (const QString &id : columnOrder(p->layout, settings)) {
-			if (!obs_data_get_bool(settings, columnKey(id).constData()))
-				continue;
-			for (const Column &c : p->layout.columns())
-				if (c.id == id)
-					shown.append(columnLabel(c));
-		}
+		viewModified(props, nullptr, settings);
 		obs_data_release(settings);
-		const QString text = shown.isEmpty() ? QStringLiteral("—") : shown.join(QStringLiteral(" · "));
-		obs_properties_add_text(columns, "columns_shown", text.toUtf8().constData(), OBS_TEXT_INFO);
-		obs_properties_add_button2(columns, "columns_edit", obs_module_text("Prop.ColumnsEdit"), editColumns,
-					   source);
 	}
-	obs_properties_add_group(props, "columns", obs_module_text("Prop.Columns"), OBS_GROUP_NORMAL, columns);
-
-	addNicknameGroup(props);
-	addLogoGroup(props);
-
-	obs_properties_t *look = obs_properties_create();
-	obs_properties_add_font(look, kFont, obs_module_text("Prop.Font"));
-	obs_properties_add_color_alpha(look, kColorHeader, obs_module_text("Prop.ColorHeader"));
-	obs_properties_add_color_alpha(look, kColorTotal, obs_module_text("Prop.ColorTotal"));
-	obs_properties_add_int(look, kColumnSpacing, obs_module_text("Prop.ColumnSpacing"), 0, 200, 1);
-	obs_properties_add_int(look, kRowSpacing, obs_module_text("Prop.RowSpacing"), 0, 200, 1);
-	obs_properties_add_int_slider(look, kOpacity, obs_module_text("Prop.Opacity"), 0, 100, 1);
-	obs_properties_add_group(props, "appearance", obs_module_text("Prop.Appearance"), OBS_GROUP_NORMAL, look);
-
-	// The block every data row sits in.
-	obs_properties_t *blocks = obs_properties_create();
-	obs_properties_add_color(blocks, kBlockColor, obs_module_text("Prop.BlockColor"));
-	obs_properties_add_int_slider(blocks, kBlockOpacity, obs_module_text("Prop.BlockOpacity"), 0, 100, 1);
-	obs_properties_add_color_alpha(blocks, kBorderColor, obs_module_text("Prop.BorderColor"));
-	obs_properties_add_int(blocks, kBorderWidth, obs_module_text("Prop.BorderWidth"), 0, 20, 1);
-	obs_properties_add_int(blocks, kCornerRadius, obs_module_text("Prop.CornerRadius"), 0, 100, 1);
-	obs_properties_add_int(blocks, kPaddingX, obs_module_text("Prop.PaddingX"), 0, 200, 1);
-	obs_properties_add_int(blocks, kPaddingY, obs_module_text("Prop.PaddingY"), 0, 200, 1);
-	obs_properties_add_group(props, "blocks", obs_module_text("Prop.Blocks"), OBS_GROUP_NORMAL, blocks);
-
-	// A colour for each shown column, in the order they are shown.
-	obs_properties_t *colors = obs_properties_create();
-	if (p && source) {
-		obs_data_t *settings = obs_source_get_settings(source);
-		for (const QString &id : columnOrder(p->layout, settings)) {
-			if (!obs_data_get_bool(settings, columnKey(id).constData()))
-				continue;
-			for (const Column &c : p->layout.columns())
-				if (c.id == id)
-					obs_properties_add_color_alpha(colors, colorKey(id).constData(),
-								       columnLabel(c).toUtf8().constData());
-		}
-		obs_data_release(settings);
-		obs_properties_add_button2(colors, "ranges_edit", obs_module_text("Prop.RangesEdit"), editRanges,
-					   source);
-	}
-	obs_properties_add_group(props, "data_colors", obs_module_text("Prop.DataColors"), OBS_GROUP_NORMAL, colors);
-
 	return props;
 }
 
@@ -866,40 +1279,49 @@ uint32_t getHeight(void *data)
 	return (*holder(data))->cy.load();
 }
 
+// Uploads an image, into the texture there is when it has the same size. A
+// null image leaves none.
+void upload(gs_texture_t *&texture, const QImage &image, bool dynamic)
+{
+	const auto w = static_cast<uint32_t>(image.width());
+	const auto h = static_cast<uint32_t>(image.height());
+	if (texture &&
+	    (!dynamic || image.isNull() || gs_texture_get_width(texture) != w || gs_texture_get_height(texture) != h)) {
+		gs_texture_destroy(texture);
+		texture = nullptr;
+	}
+	if (image.isNull())
+		return;
+	const uint8_t *bits = image.constBits();
+	if (texture)
+		gs_texture_set_image(texture, bits, static_cast<uint32_t>(image.bytesPerLine()), false);
+	else
+		texture = gs_texture_create(w, h, GS_RGBA, 1, &bits, dynamic ? GS_DYNAMIC : 0);
+}
+
 void videoRender(void *data, gs_effect_t *effect)
 {
 	OverlaySource &s = **holder(data);
 
-	QImage image;
+	Rendered rendered;
+	std::shared_ptr<const Emblem> emblem;
 	bool changed = false;
 	{
 		std::lock_guard<std::mutex> lock(s.mu);
 		if (s.hasPending) {
-			image = std::move(s.pending);
-			s.pending = QImage();
+			rendered = std::move(s.pending);
+			s.pending = Rendered();
+			emblem = std::move(s.pendingEmblem);
 			s.hasPending = false;
 			changed = true;
 		}
 	}
 	if (changed) {
-		if (image.isNull()) {
-			if (s.texture)
-				gs_texture_destroy(s.texture);
-			s.texture = nullptr;
-		} else {
-			const auto w = static_cast<uint32_t>(image.width());
-			const auto h = static_cast<uint32_t>(image.height());
-			const uint8_t *bits = image.constBits();
-			if (s.texture &&
-			    (gs_texture_get_width(s.texture) != w || gs_texture_get_height(s.texture) != h)) {
-				gs_texture_destroy(s.texture);
-				s.texture = nullptr;
-			}
-			if (s.texture)
-				gs_texture_set_image(s.texture, bits, static_cast<uint32_t>(image.bytesPerLine()),
-						     false);
-			else
-				s.texture = gs_texture_create(w, h, GS_RGBA, 1, &bits, GS_DYNAMIC);
+		upload(s.texture, rendered.image, true);
+		s.emblemRect = rendered.emblem;
+		if (emblem != s.emblem) {
+			upload(s.emblemTexture, emblem ? emblem->atlas : QImage(), false);
+			s.emblem = emblem;
 		}
 	}
 	if (!s.texture)
@@ -912,6 +1334,20 @@ void videoRender(void *data, gs_effect_t *effect)
 	gs_eparam_t *const param = gs_effect_get_param_by_name(effect, "image");
 	gs_effect_set_texture_srgb(param, s.texture);
 	gs_draw_sprite(s.texture, 0, gs_texture_get_width(s.texture), gs_texture_get_height(s.texture));
+	if (s.emblem && s.emblemTexture) {
+		// All frames are in the texture; a new one costs no upload.
+		const Emblem &e = *s.emblem;
+		const int frame = e.frameAt(obs_get_video_frame_time());
+		const auto side = static_cast<uint32_t>(e.frameSide);
+		const auto k = static_cast<float>(s.emblemRect.width() / e.frameSide);
+		gs_matrix_push();
+		gs_matrix_translate3f(static_cast<float>(s.emblemRect.x()), static_cast<float>(s.emblemRect.y()), 0.0f);
+		gs_matrix_scale3f(k, k, 1.0f);
+		gs_effect_set_texture_srgb(param, s.emblemTexture);
+		gs_draw_sprite_subregion(s.emblemTexture, 0, static_cast<uint32_t>(frame % e.columns) * side,
+					 static_cast<uint32_t>(frame / e.columns) * side, side, side);
+		gs_matrix_pop();
+	}
 	gs_blend_state_pop();
 	gs_enable_framebuffer_srgb(previous);
 }
@@ -935,7 +1371,7 @@ void *createCopy(obs_data_t *settings, obs_source_t *source)
 		std::lock_guard<std::mutex> lock(g_registryMu);
 		g_registry.push_back(s);
 	}
-	syncExtraAccounts();
+	syncWatched();
 	requestRender(s);
 	return new std::shared_ptr<OverlaySource>(std::move(s));
 }
@@ -944,7 +1380,7 @@ void updateCopy(void *data, obs_data_t *settings)
 {
 	auto &s = *holder(data);
 	readCopySettings(*s, settings);
-	syncExtraAccounts();
+	syncWatched();
 	requestRender(s);
 }
 
@@ -974,7 +1410,7 @@ QString copyStatus(const AccountRef &ref)
 	case Feed::Status::Loading:
 	case Feed::Status::Live: {
 		QString text = uiText("Copy.Live").arg(nicknameCaption(f->nickname, f->clanTag));
-		if (!f->hasReading)
+		if (!f->hasReading && f->ratingBattles.isEmpty())
 			text += QLatin1Char('\n') + uiText("Copy.NoReading");
 		return text;
 	}
@@ -996,41 +1432,48 @@ obs_properties_t *getCopyProperties(void *data)
 {
 	OverlaySource *s = data ? holder(data)->get() : nullptr;
 	obs_properties_t *props = obs_properties_create();
-	addVersion(props);
-	obs_properties_add_text(props, "copy_hint", obs_module_text("Copy.Hint"), OBS_TEXT_INFO);
+	if (!connectionFine())
+		addConnection(props);
 
 	obs_property_t *id =
 		obs_properties_add_text(props, kAccountId, obs_module_text("Copy.AccountId"), OBS_TEXT_DEFAULT);
 	obs_property_set_long_description(id, obs_module_text("Copy.AccountIdHint"));
-	obs_property_t *realm = obs_properties_add_list(props, kAccountRealm, obs_module_text("Settings.Realm"),
-							OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
+	obs_property_t *realm = addList(props, kAccountRealm, "Settings.Realm", {});
 	for (const char *r : {"eu", "com", "asia"})
 		obs_property_list_add_string(realm, obs_module_text(QByteArray("Realm.").append(r).constData()), r);
 
-	obs_property_t *from = obs_properties_add_list(props, kStyleFrom, obs_module_text("Copy.StyleFrom"),
-						       OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
-	obs_property_list_add_string(from, obs_module_text("Copy.StyleFirst"), "");
-	for (const auto &main : allSources()) {
-		if (main->isCopy)
-			continue;
-		obs_property_list_add_string(from, obs_source_get_name(main->source),
-					     obs_source_get_uuid(main->source));
-	}
-
+	AccountRef ref;
+	bool table = true;
 	if (s) {
-		AccountRef ref;
+		QString styleFrom;
 		{
 			std::lock_guard<std::mutex> lock(s->mu);
 			ref = s->account;
+			styleFrom = s->styleFrom;
+		}
+		if (const auto main = mainFor(styleFrom)) {
+			std::lock_guard<std::mutex> lock(main->mu);
+			table = main->look.stats != Stats::Rating;
+			ref.rating = !table;
 		}
 		obs_properties_add_text(props, "copy_status", copyStatus(ref).toUtf8().constData(), OBS_TEXT_INFO);
-		addNicknameGroup(props);
-		addLogoGroup(props);
 		obs_properties_add_button2(
-			props, "copy_refresh", obs_module_text("Prop.RefreshTanks"),
+			props, "copy_refresh", obs_module_text("Copy.Refresh"),
 			[](obs_properties_t *, obs_property_t *, void *) { return true; }, nullptr);
 	}
-	addConnectionButton(props);
+
+	obs_property_t *from = addList(props, kStyleFrom, "Copy.StyleFrom", {{"Copy.StyleFirst", ""}});
+	obs_property_set_long_description(from, obs_module_text("Copy.Hint"));
+	for (const auto &main : allSources())
+		if (!main->isCopy)
+			obs_property_list_add_string(from, obs_source_get_name(main->source),
+						     obs_source_get_uuid(main->source));
+
+	addNickname(props);
+	// The rating looks draw the nickname in the main source's font.
+	obs_property_set_visible(obs_properties_get(props, kNicknameFont), table);
+	obs_property_set_visible(obs_properties_get(props, kColorNickname), table);
+	addLogo(props);
 	return props;
 }
 
@@ -1161,9 +1604,9 @@ void normalizeSceneScales()
 		if (cx > 0 && owner) {
 			obs_data_t *settings = obs_source_get_settings(owner->source);
 			// The logo keeps its size; the table takes all of the change.
-			const uint32_t tableCx = std::min(cx, f.source->tableCx.load());
-			obs_data_set_int(settings, kWidth,
-					 std::max(0L, std::lround(cx * scale.x) - static_cast<long>(cx - tableCx)));
+			const uint32_t bodyCx = std::min(cx, f.source->bodyCx.load());
+			obs_data_set_int(settings, f.source->widthKey.load(),
+					 std::max(0L, std::lround(cx * scale.x) - static_cast<long>(cx - bodyCx)));
 			obs_source_update(owner->source, settings);
 			obs_data_release(settings);
 		}

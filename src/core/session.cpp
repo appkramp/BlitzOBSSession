@@ -20,11 +20,11 @@ void Counters::add(const Counters &other)
 		values_[it.key()] += it.value();
 }
 
-bool BattleRecord::fromJson(const QJsonObject &obj, BattleRecord &out)
+bool BattleRecord::fromJson(const QJsonObject &obj, BattleRecord &out, bool rating)
 {
 	const QJsonValue id = obj.value(QStringLiteral("id"));
 	const QJsonValue tank = obj.value(QStringLiteral("tank_id"));
-	if (!id.isDouble() || !tank.isDouble())
+	if (!id.isDouble() || (!tank.isDouble() && !rating))
 		return false;
 
 	out.id = static_cast<qint64>(id.toDouble());
@@ -33,7 +33,14 @@ bool BattleRecord::fromJson(const QJsonObject &obj, BattleRecord &out)
 	out.count = obj.value(QStringLiteral("count")).toInt(1);
 	out.approximate = obj.value(QStringLiteral("approximate")).toBool();
 	out.all = obj.value(QStringLiteral("values")).toObject().value(QStringLiteral("all")).toObject();
-	return out.id > 0 && out.tankId > 0;
+	out.season = 0;
+	out.ratingBefore.reset();
+	if (rating) {
+		out.season = obj.value(QStringLiteral("season")).toInt();
+		if (const QJsonValue before = obj.value(QStringLiteral("rating_before")); before.isDouble())
+			out.ratingBefore = before.toDouble();
+	}
+	return out.id > 0 && (out.tankId > 0 || rating);
 }
 
 bool Session::add(const BattleRecord &record)

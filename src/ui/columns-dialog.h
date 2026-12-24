@@ -22,7 +22,7 @@ public:
 		bool visible = true;
 	};
 
-	ColumnsDialog(const QList<Item> &items, QWidget *parent);
+	ColumnsDialog(const QString &title, const QList<Item> &items, QWidget *parent);
 
 	// In display order.
 	QList<Item> items() const;

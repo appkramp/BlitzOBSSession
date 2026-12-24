@@ -1,8 +1,9 @@
 #pragma once
 
-// docs/overlay-protocol.md, as data: building the client's messages and reading
-// the server's. No I/O here.
+// The server's docs/overlay.md, as data: building the client's messages and
+// reading the server's. No I/O here.
 
+#include "rating.h"
 #include "session.h"
 
 #include <QDateTime>
@@ -14,13 +15,16 @@
 namespace bss::protocol {
 
 // Protocol 2: one key streams several accounts, one subscription per
-// (account, realm). The server still speaks 1 to older plugins.
+// (account, realm, mode). The server still speaks 1 to older plugins.
 constexpr int kVersion = 2;
 
 QByteArray hello(const QString &key, const QString &client, int version = kVersion);
-// `accountId` 0 is the key's own account.
-QByteArray subscribe(qint64 accountId, const QString &realm, const QDateTime &since, qint64 afterId);
-QByteArray unsubscribe(qint64 accountId, const QString &realm);
+// `accountId` 0 is the key's own account. `rating` asks for rating battles
+// instead of regular ones: only of a server whose welcome lists that mode, an
+// older one would take it for a regular subscription.
+QByteArray subscribe(qint64 accountId, const QString &realm, const QDateTime &since, qint64 afterId,
+		     bool rating = false);
+QByteArray unsubscribe(qint64 accountId, const QString &realm, bool rating = false);
 QByteArray ping();
 
 struct Account {
@@ -31,12 +35,15 @@ struct Account {
 };
 
 struct Message {
-	enum class Type { Unknown, Welcome, Subscribed, Unsubscribed, History, Battles, Account, Error, Pong };
+	enum class Type { Unknown, Welcome, Subscribed, Unsubscribed, History, Battles, Rating, Account, Error, Pong };
 
 	Type type = Type::Unknown;
 	Account account;             // welcome, account
 	int maxExtraAccounts = 0;    // welcome
 	QStringList serverRealms;    // welcome: the realms the server collects
+	bool ratingMode = false;     // welcome: the server has rating battles
+	bool rating = false;         // about a rating subscription, not a regular one
+	RatingStanding standing;     // rating
 	qint64 accountId = 0;        // subscribed, unsubscribed, history, battles, error about a subscription
 	QString realm;               // the same, and history, battles
 	QString nickname;            // subscribed

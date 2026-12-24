@@ -1,5 +1,6 @@
 #include "ranges-dialog.h"
 
+#include "muted-label.h"
 #include "plugin.h"
 
 #include <QColorDialog>
@@ -7,7 +8,6 @@
 #include <QDialogButtonBox>
 #include <QDoubleSpinBox>
 #include <QHBoxLayout>
-#include <QLabel>
 #include <QPushButton>
 #include <QToolButton>
 #include <QVBoxLayout>
@@ -19,14 +19,24 @@ namespace bss {
 
 namespace {
 
+constexpr double kUnbounded = -std::numeric_limits<double>::infinity();
+
 // A button that shows its colour and picks a new one.
-void paintSwatch(QPushButton *button, const QString &color)
+void paintSwatch(QPushButton *button, const QColor &color)
 {
 	button->setProperty("color", color);
-	button->setText(color.toUpper());
+	QString text = color.name().toUpper();
+	if (color.alpha() < 255)
+		text += QStringLiteral(" · %1 %").arg(std::lround(color.alphaF() * 100));
+	button->setText(text);
 	button->setStyleSheet(
 		QStringLiteral("QPushButton { background: %1; color: %2; }")
-			.arg(color, QColor(color).lightness() > 140 ? QStringLiteral("#000") : QStringLiteral("#fff")));
+			.arg(color.name(), color.lightness() > 140 ? QStringLiteral("#000") : QStringLiteral("#fff")));
+}
+
+QColor swatchColor(const QPushButton *button)
+{
+	return button->property("color").value<QColor>();
 }
 
 } // namespace
@@ -36,40 +46,33 @@ RangesDialog::RangesDialog(const QList<ColumnInfo> &columns, const QString &sele
 	  columns_(columns)
 {
 	setWindowTitle(uiText("Ranges.Title"));
-	setMinimumWidth(420);
-
-	auto *hint = new QLabel(uiText("Ranges.Hint"));
-	hint->setWordWrap(true);
 
 	picker_ = new QComboBox;
 	for (const ColumnInfo &c : columns_)
 		picker_->addItem(c.label, c.id);
+	hint_ = mutedLabel();
 
 	auto *rowsBox = new QWidget;
 	rows_ = new QVBoxLayout(rowsBox);
 	rows_->setContentsMargins(0, 0, 0, 0);
 
-	auto *add = new QPushButton(uiText("Ranges.Add"));
-	connect(add, &QPushButton::clicked, this, [this] {
-		harvest();
-		QList<ValueRange> ranges = edited_.value(columns_[shown_].id);
-		const double last = ranges.isEmpty() || std::isinf(ranges.last().from) ? 45.0
-										       : ranges.last().from + 5.0;
-		ranges.append({ranges.isEmpty() ? -std::numeric_limits<double>::infinity() : last,
-			       QStringLiteral("#ffffff")});
-		edited_.insert(columns_[shown_].id, ranges);
-		reset_.remove(columns_[shown_].id);
-		rebuild(ranges);
+	add_ = new QPushButton(uiText("Ranges.Add"));
+	connect(add_, &QPushButton::clicked, this, &RangesDialog::addCondition);
+	preset_ = new QPushButton;
+	connect(preset_, &QPushButton::clicked, this, [this] {
+		columns_[shown_].ranges = columns_[shown_].preset;
+		rebuild();
 	});
 	auto *defaults = new QPushButton(uiText("Ranges.Defaults"));
 	connect(defaults, &QPushButton::clicked, this, [this] {
-		const ColumnInfo &c = columns_[shown_];
-		edited_.remove(c.id);
-		reset_.insert(c.id);
-		rebuild(c.defaults);
+		ColumnInfo &c = columns_[shown_];
+		c.color = c.defaultColor;
+		c.ranges = c.defaults;
+		rebuild();
 	});
 	auto *actions = new QHBoxLayout;
-	actions->addWidget(add);
+	actions->addWidget(add_);
+	actions->addWidget(preset_);
 	actions->addStretch(1);
 	actions->addWidget(defaults);
 
@@ -80,13 +83,20 @@ RangesDialog::RangesDialog(const QList<ColumnInfo> &columns, const QString &sele
 	});
 	connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
 
-	auto *layout = new QVBoxLayout(this);
-	layout->addWidget(hint);
+	// The window is as tall as the conditions need.
+	auto *content = new QWidget;
+	content->setFixedWidth(440);
+	auto *layout = new QVBoxLayout(content);
+	layout->setContentsMargins(0, 0, 0, 0);
 	layout->addWidget(picker_);
+	layout->addWidget(hint_);
 	layout->addWidget(rowsBox);
 	layout->addLayout(actions);
-	layout->addStretch(1);
+	layout->addSpacing(8);
 	layout->addWidget(buttons);
+	auto *outer = new QVBoxLayout(this);
+	outer->addWidget(content);
+	outer->setSizeConstraint(QLayout::SetFixedSize);
 
 	connect(picker_, &QComboBox::currentIndexChanged, this, &RangesDialog::showColumn);
 	const int start = std::max(0, picker_->findData(selected));
@@ -101,96 +111,122 @@ void RangesDialog::showColumn(int index)
 	harvest();
 	shown_ = index;
 	const ColumnInfo &c = columns_[index];
-	if (reset_.contains(c.id))
-		rebuild(c.defaults);
-	else
-		rebuild(edited_.value(c.id, c.current));
+	add_->setVisible(c.byValue);
+	preset_->setText(c.presetLabel);
+	preset_->setVisible(!c.preset.isEmpty());
+	rebuild();
 }
 
-// Reads the rows on screen back into edited_, sorted.
+// Reads the rows on screen back into the figure they belong to. One row is
+// the colour of every value, so no conditions.
 void RangesDialog::harvest()
 {
 	if (shown_ < 0)
 		return;
-	const ColumnInfo &c = columns_[shown_];
+	ColumnInfo &c = columns_[shown_];
 	QList<ValueRange> ranges;
+	QColor last;
 	for (int i = 0; i < rows_->count(); ++i) {
 		QWidget *row = rows_->itemAt(i)->widget();
-		if (!row)
-			continue;
-		auto *spin = row->findChild<QDoubleSpinBox *>();
-		auto *swatch = row->findChild<QPushButton *>();
-		if (!spin || !swatch)
-			continue;
-		const double from = row->property("first").toBool() ? -std::numeric_limits<double>::infinity()
-								    : spin->value();
-		ranges.append({from, swatch->property("color").toString()});
+		last = swatchColor(row->findChild<QPushButton *>());
+		ranges.append({i == 0 ? kUnbounded : row->findChild<QDoubleSpinBox *>()->value(), last.name()});
 	}
-	ranges = parseRanges(formatRanges(ranges));
-	const QList<ValueRange> original = reset_.contains(c.id) ? c.defaults : c.current;
-	if (ranges != original || edited_.contains(c.id)) {
-		edited_.insert(c.id, ranges);
-		reset_.remove(c.id);
+	if (ranges.size() > 1) {
+		c.ranges = parseRanges(formatRanges(ranges)); // sorted
+	} else if (ranges.size() == 1 && ranges != c.ranges) {
+		c.ranges.clear();
+		c.color = last;
 	}
 }
 
-void RangesDialog::rebuild(const QList<ValueRange> &ranges)
+void RangesDialog::rebuild()
 {
 	while (QLayoutItem *item = rows_->takeAt(0)) {
-		delete item->widget();
+		// A row's own button may be what got us here.
+		item->widget()->hide();
+		item->widget()->deleteLater();
 		delete item;
 	}
-	for (qsizetype i = 0; i < ranges.size(); ++i)
-		addRow(ranges[i].from, ranges[i].color, i == 0);
-	if (ranges.isEmpty()) {
-		auto *none = new QLabel(uiText("Ranges.None"));
-		none->setWordWrap(true);
-		rows_->addWidget(none);
-	}
+	const ColumnInfo &c = columns_[shown_];
+	if (c.ranges.isEmpty())
+		addRow(kUnbounded, c.color, true, true);
+	for (qsizetype i = 0; i < c.ranges.size(); ++i)
+		addRow(c.ranges[i].from, QColor(c.ranges[i].color), i == 0, c.ranges.size() == 1);
+	hint_->setText(uiText(!c.byValue ? "Ranges.HintText" : c.ranges.size() > 1 ? "Ranges.Hint" : "Ranges.None"));
+	updateLabels();
 }
 
-void RangesDialog::addRow(double from, const QString &color, bool first)
+void RangesDialog::addCondition()
+{
+	harvest();
+	ColumnInfo &c = columns_[shown_];
+	if (c.ranges.isEmpty())
+		c.ranges.append({kUnbounded, c.color.name()});
+	const double last = c.ranges.last().from;
+	c.ranges.append({std::isinf(last) ? c.firstFrom : last + c.step, QStringLiteral("#ffffff")});
+	rebuild();
+}
+
+// The first row has no threshold of its own: it ends where the next begins.
+void RangesDialog::updateLabels()
+{
+	if (rows_->count() == 0)
+		return;
+	auto *label = rows_->itemAt(0)->widget()->findChild<QLabel *>();
+	if (rows_->count() == 1) {
+		label->setText(uiText("Ranges.Any"));
+		return;
+	}
+	const auto *next = rows_->itemAt(1)->widget()->findChild<QDoubleSpinBox *>();
+	label->setText(uiText("Ranges.Below").arg(next->text()));
+}
+
+void RangesDialog::addRow(double from, const QColor &color, bool first, bool only)
 {
 	const ColumnInfo &c = columns_[shown_];
 	auto *row = new QWidget;
-	row->setProperty("first", first);
 	auto *h = new QHBoxLayout(row);
 	h->setContentsMargins(0, 0, 0, 0);
 
-	auto *label = new QLabel(first ? uiText("Ranges.Below") : uiText("Ranges.From"));
-	auto *spin = new QDoubleSpinBox;
-	spin->setRange(-1e9, 1e9);
-	spin->setDecimals(std::max(0, c.decimals));
-	spin->setSuffix(c.suffix.isEmpty() ? QString() : QStringLiteral(" ") + c.suffix);
-	spin->setValue(std::isinf(from) ? 0.0 : from);
-	spin->setVisible(!first);
+	auto *label = new QLabel(uiText("Ranges.From"));
+	h->addWidget(label);
+	if (first) {
+		h->addStretch(1);
+	} else {
+		auto *spin = new QDoubleSpinBox;
+		spin->setRange(-1e9, 1e9);
+		spin->setDecimals(std::max(0, c.decimals));
+		spin->setSuffix(c.suffix.isEmpty() ? QString() : QStringLiteral(" ") + c.suffix);
+		spin->setValue(from);
+		connect(spin, &QDoubleSpinBox::valueChanged, this, &RangesDialog::updateLabels);
+		h->addWidget(spin, 1);
+	}
 
 	auto *swatch = new QPushButton;
-	swatch->setMinimumWidth(110);
+	swatch->setMinimumWidth(130);
 	paintSwatch(swatch, color);
-	connect(swatch, &QPushButton::clicked, this, [this, swatch] {
-		const QColor picked = QColorDialog::getColor(QColor(swatch->property("color").toString()), this,
-							     uiText("Ranges.Title"));
+	connect(swatch, &QPushButton::clicked, this, [this, swatch, only] {
+		const QColor picked = QColorDialog::getColor(swatchColor(swatch), this, uiText("Ranges.Title"),
+							     only ? QColorDialog::ShowAlphaChannel
+								  : QColorDialog::ColorDialogOptions());
 		if (picked.isValid())
-			paintSwatch(swatch, picked.name());
+			paintSwatch(swatch, picked);
 	});
-
-	auto *remove = new QToolButton;
-	remove->setText(QStringLiteral("✕"));
-	connect(remove, &QToolButton::clicked, this, [this, row] {
-		rows_->removeWidget(row);
-		row->deleteLater();
-		row->hide();
-		harvest();
-		rebuild(edited_.value(columns_[shown_].id));
-	});
-
-	h->addWidget(label);
-	h->addWidget(spin, 1);
-	if (first)
-		h->addStretch(1);
 	h->addWidget(swatch);
-	h->addWidget(remove);
+
+	if (!only) {
+		auto *remove = new QToolButton;
+		remove->setText(QStringLiteral("✕"));
+		remove->setToolTip(uiText("Ranges.Remove"));
+		connect(remove, &QToolButton::clicked, this, [this, row] {
+			rows_->removeWidget(row);
+			row->hide();
+			row->deleteLater();
+			harvest();
+			rebuild();
+		});
+		h->addWidget(remove);
+	}
 	rows_->addWidget(row);
 }
 

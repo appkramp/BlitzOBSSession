@@ -9,15 +9,6 @@ namespace bss {
 
 namespace {
 
-QLocale localeFor(const QString &language)
-{
-	if (language == QLatin1String("ru"))
-		return QLocale(QLocale::Russian, QLocale::Russia);
-	if (language == QLatin1String("uk"))
-		return QLocale(QLocale::Ukrainian, QLocale::Ukraine);
-	return QLocale(QLocale::English, QLocale::UnitedStates);
-}
-
 const QString kDash = QStringLiteral("—");
 
 const Column *findColumn(const Layout &layout, const QString &id)
@@ -188,10 +179,35 @@ QString formatValue(double value, int decimals, const QString &suffix, const QLo
 	return l.toString(value, 'f', decimals) + suffix;
 }
 
+QLocale overlayLocale(const QString &language)
+{
+	if (language == QLatin1String("ru"))
+		return QLocale(QLocale::Russian, QLocale::Russia);
+	if (language == QLatin1String("uk"))
+		return QLocale(QLocale::Ukrainian, QLocale::Ukraine);
+	return QLocale(QLocale::English, QLocale::UnitedStates);
+}
+
+Cell valueCell(const Column &c, const Counters &counters, const QLocale &locale)
+{
+	Cell cell;
+	cell.align = Cell::Align::Right;
+	if (counters.value(QStringLiteral("battles")) <= 0) {
+		cell.text = kDash;
+		return cell;
+	}
+	const double v = c.expr->eval(counters);
+	cell.text = formatValue(v, c.decimals, c.suffix, locale);
+	// Compared as the viewer reads it: 44.996 shows as 45.00 and is 45.
+	const double scale = std::pow(10.0, c.decimals);
+	cell.value = std::round(v * scale) / scale;
+	return cell;
+}
+
 Table buildTable(const Layout &layout, const Session &session, const Catalog &catalog, const TableOptions &options,
 		 const Translate &tr)
 {
-	const QLocale locale = localeFor(options.language);
+	const QLocale locale = overlayLocale(options.language);
 
 	QList<const Column *> columns;
 	for (const QString &id : options.columns)
@@ -232,21 +248,6 @@ Table buildTable(const Layout &layout, const Session &session, const Catalog &ca
 		return Cell::Align::Right;
 	};
 
-	auto valueCell = [&](const Column &c, const Counters &counters) {
-		Cell cell;
-		cell.align = Cell::Align::Right;
-		if (counters.value(QStringLiteral("battles")) <= 0) {
-			cell.text = kDash;
-			return cell;
-		}
-		const double v = c.expr->eval(counters);
-		cell.text = formatValue(v, c.decimals, c.suffix, locale);
-		// Compared as the viewer reads it: 44.996 shows as 45.00 and is 45.
-		const double scale = std::pow(10.0, c.decimals);
-		cell.value = std::round(v * scale) / scale;
-		return cell;
-	};
-
 	auto dataRow = [&](const RowData &r) {
 		QList<Cell> row;
 		for (const Column *c : columns) {
@@ -264,7 +265,7 @@ Table buildTable(const Layout &layout, const Session &session, const Catalog &ca
 				cell.text = rowName(r, catalog, options.language);
 				break;
 			case Column::Kind::Value:
-				cell = valueCell(*c, r.counters);
+				cell = valueCell(*c, r.counters, locale);
 				break;
 			}
 			row.append(cell);
@@ -310,7 +311,7 @@ Table buildTable(const Layout &layout, const Session &session, const Catalog &ca
 			Cell cell;
 			cell.align = alignOf(c);
 			if (c.kind == Column::Kind::Value) {
-				cell = valueCell(c, session.totals());
+				cell = valueCell(c, session.totals(), locale);
 			} else if (i == labelAt) {
 				cell.text = tr(QStringLiteral("Overlay.Total"));
 				cell.align = Cell::Align::Left;

@@ -1,25 +1,49 @@
 #include "columns-dialog.h"
 
+#include "muted-label.h"
 #include "plugin.h"
+
+#include <obs-module.h>
 
 #include <QDialogButtonBox>
 #include <QHBoxLayout>
-#include <QLabel>
 #include <QListWidget>
 #include <QPushButton>
 #include <QVBoxLayout>
 
 namespace bss {
 
-ColumnsDialog::ColumnsDialog(const QList<Item> &items, QWidget *parent) : QDialog(parent)
+namespace {
+
+// OBS's themes have no check boxes for lists: they come out invisible, or in
+// the corner of the row. These are the plugin's own.
+QString checkBoxStyle()
 {
-	setWindowTitle(uiText("Columns.Title"));
+	const auto icon = [](const char *file) {
+		char *path = obs_module_file(file);
+		const QString out = QString::fromUtf8(path);
+		bfree(path);
+		return out;
+	};
+	const QString on = icon("icons/check-on.svg");
+	const QString off = icon("icons/check-off.svg");
+	if (on.isEmpty() || off.isEmpty())
+		return QString();
+	return QStringLiteral("QListWidget::indicator { width: 16px; height: 16px; subcontrol-position: left center; }"
+			      "QListWidget::indicator:checked { image: url(\"%1\"); }"
+			      "QListWidget::indicator:unchecked { image: url(\"%2\"); }")
+		.arg(on, off);
+}
+
+} // namespace
+
+ColumnsDialog::ColumnsDialog(const QString &title, const QList<Item> &items, QWidget *parent) : QDialog(parent)
+{
+	setWindowTitle(title);
 	setMinimumSize(320, 380);
 
-	auto *hint = new QLabel(uiText("Columns.Hint"));
-	hint->setWordWrap(true);
-
 	list_ = new QListWidget;
+	list_->setStyleSheet(checkBoxStyle());
 	list_->setDragDropMode(QAbstractItemView::InternalMove);
 	list_->setDefaultDropAction(Qt::MoveAction);
 	list_->setSelectionMode(QAbstractItemView::SingleSelection);
@@ -50,7 +74,7 @@ ColumnsDialog::ColumnsDialog(const QList<Item> &items, QWidget *parent) : QDialo
 	connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
 
 	auto *layout = new QVBoxLayout(this);
-	layout->addWidget(hint);
+	layout->addWidget(mutedLabel(uiText("Columns.Hint")));
 	layout->addLayout(body, 1);
 	layout->addWidget(buttons);
 }

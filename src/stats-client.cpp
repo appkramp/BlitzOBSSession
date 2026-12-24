@@ -87,33 +87,35 @@ void StatsClient::setConfig(const Config &config)
 		subscribeAll();
 }
 
-void StatsClient::setExtraAccounts(const QList<AccountRef> &accounts)
+void StatsClient::setWatched(const QList<AccountRef> &refs)
 {
 	QList<AccountRef> wanted;
-	for (const AccountRef &a : accounts)
-		if (!a.isOwn() && !a.realm.isEmpty() && !wanted.contains(a))
-			wanted.append(a);
-	if (wanted == extras_)
+	for (AccountRef r : refs) {
+		if (r.isOwn())
+			r.realm.clear(); // the configured one, whichever it is
+		const bool valid = r.isOwn() ? r.rating : !r.realm.isEmpty();
+		if (valid && !wanted.contains(r))
+			wanted.append(r);
+	}
+	if (wanted == watched_)
 		return;
 
-	for (const AccountRef &old : std::as_const(extras_)) {
-		if (wanted.contains(old))
+	for (const AccountRef &old : std::as_const(watched_)) {
+		if (wanted.contains(old) || sharesFeed(old, wanted))
 			continue;
-		const QString key = keyOf(old);
-		if (key == ownKey())
-			continue; // the key's own account, under another name
-		feeds_.remove(key);
-		if (connected_ && version_ >= 2)
-			socket_->sendText(protocol::unsubscribe(old.id, old.realm));
+		const Feed::Status status = feeds_.take(keyOf(old)).status;
+		if (connected_ && version_ >= 2 && status != Feed::Status::Unsupported)
+			socket_->sendText(protocol::unsubscribe(old.isOwn() ? account_.accountId : old.id,
+								old.isOwn() ? config_.realm : old.realm, old.rating));
 	}
-	const QList<AccountRef> before = extras_;
-	extras_ = wanted;
-	for (const AccountRef &a : std::as_const(extras_)) {
-		if (before.contains(a))
+	const QList<AccountRef> before = watched_;
+	watched_ = wanted;
+	for (const AccountRef &r : std::as_const(watched_)) {
+		if (before.contains(r) || sharesFeed(r, before))
 			continue;
-		feeds_[keyOf(a)];
+		feeds_[keyOf(r)];
 		if (connected_)
-			subscribe(a);
+			subscribe(r);
 	}
 	markDataChanged();
 	emit stateChanged();
@@ -125,23 +127,39 @@ const Feed *StatsClient::feed(const AccountRef &ref) const
 	return it == feeds_.constEnd() ? nullptr : &it.value();
 }
 
+// The key's own account may also be asked for by its id; it is one feed.
 QString StatsClient::keyOf(const AccountRef &ref) const
 {
-	return ref.isOwn() ? ownKey() : keyOf(ref.id, ref.realm);
+	const bool own = ref.isOwn() || (ref.id == account_.accountId && ref.realm == config_.realm);
+	const QString account = own ? ownKey() : QStringLiteral("%1:%2").arg(ref.id).arg(ref.realm);
+	return ref.rating ? account + QStringLiteral(":rating") : account;
 }
 
-// The key's own account may also be asked for by its id; it is one feed.
-QString StatsClient::keyOf(qint64 accountId, const QString &realm) const
+QString StatsClient::keyOf(const protocol::Message &m) const
 {
-	if (accountId == 0 || (accountId == account_.accountId && realm == config_.realm))
-		return ownKey();
-	return QStringLiteral("%1:%2").arg(accountId).arg(realm);
+	return keyOf(AccountRef{m.accountId, m.realm, m.rating});
+}
+
+// The key's own account under another name: its regular battles, always
+// subscribed, or one of `others`.
+bool StatsClient::sharesFeed(const AccountRef &ref, const QList<AccountRef> &others) const
+{
+	const QString key = keyOf(ref);
+	if (key == ownKey())
+		return true;
+	for (const AccountRef &o : others)
+		if (!(o == ref) && keyOf(o) == key)
+			return true;
+	return false;
 }
 
 void StatsClient::clearSessions()
 {
-	for (Feed &f : feeds_)
+	for (Feed &f : feeds_) {
 		f.session.clear();
+		f.standing = RatingStanding();
+		f.ratingBattles.clear();
+	}
 	feeds_[ownKey()];
 	markDataChanged();
 }
@@ -200,8 +218,12 @@ void StatsClient::reload()
 void StatsClient::subscribeAll()
 {
 	subscribe(AccountRef{});
-	for (const AccountRef &a : std::as_const(extras_))
-		subscribe(a);
+	QList<AccountRef> done;
+	for (const AccountRef &r : std::as_const(watched_)) {
+		if (!sharesFeed(r, done))
+			subscribe(r);
+		done.append(r);
+	}
 	setState(State::Loading);
 }
 
@@ -209,11 +231,8 @@ void StatsClient::subscribeAll()
 // gets only what it missed.
 void StatsClient::subscribe(const AccountRef &ref)
 {
-	const QString key = keyOf(ref);
-	Feed &f = feeds_[key];
-	if (!ref.isOwn() && key == ownKey())
-		return; // the key's own account, already subscribed
-	if (!ref.isOwn() && version_ < 2) {
+	Feed &f = feeds_[keyOf(ref)];
+	if ((!ref.isOwn() && version_ < 2) || (ref.rating && !ratingMode_)) {
 		f.status = Feed::Status::Unsupported;
 		emit stateChanged();
 		return;
@@ -221,7 +240,8 @@ void StatsClient::subscribe(const AccountRef &ref)
 	f.status = Feed::Status::Loading;
 	f.error.clear();
 	const QString realm = ref.isOwn() ? config_.realm : ref.realm;
-	socket_->sendText(protocol::subscribe(ref.id, realm, periodStart_, f.session.lastId()));
+	const qint64 after = ref.rating ? f.ratingBattles.lastId() : f.session.lastId();
+	socket_->sendText(protocol::subscribe(ref.id, realm, periodStart_, after, ref.rating));
 }
 
 void StatsClient::onOpened()
@@ -249,8 +269,9 @@ void StatsClient::onText(const QByteArray &text)
 		lastError_.clear();
 		account_ = m.account;
 		maxExtra_ = m.maxExtraAccounts;
-		obs_log(LOG_INFO, "connected as %s (%lld), protocol %d", qPrintable(account_.nickname),
-			static_cast<long long>(account_.accountId), version_);
+		ratingMode_ = m.ratingMode;
+		obs_log(LOG_INFO, "connected as %s (%lld), protocol %d%s", qPrintable(account_.nickname),
+			static_cast<long long>(account_.accountId), version_, ratingMode_ ? ", rating battles" : "");
 		feeds_[ownKey()].nickname = account_.nickname;
 		feeds_[ownKey()].clanTag = account_.clanTag;
 		subscribeAll();
@@ -262,7 +283,7 @@ void StatsClient::onText(const QByteArray &text)
 		break;
 
 	case Type::Subscribed: {
-		const QString key = keyOf(m.accountId, m.realm);
+		const QString key = keyOf(m);
 		if (!feeds_.contains(key))
 			break; // dropped since
 		Feed &f = feeds_[key];
@@ -274,10 +295,19 @@ void StatsClient::onText(const QByteArray &text)
 		break;
 	}
 
+	case Type::Rating: {
+		auto it = feeds_.find(keyOf(m));
+		if (it == feeds_.end() || it->standing == m.standing)
+			break;
+		it->standing = m.standing;
+		markDataChanged();
+		break;
+	}
+
 	case Type::History:
 	case Type::Battles: {
 		// Protocol 1 names no account: everything is the key's own.
-		const QString key = version_ >= 2 ? keyOf(m.accountId, m.realm) : ownKey();
+		const QString key = version_ >= 2 ? keyOf(m) : ownKey();
 		if (key == ownKey() && m.realm != config_.realm)
 			break; // an answer to a subscription since replaced
 		auto it = feeds_.find(key);
@@ -285,7 +315,7 @@ void StatsClient::onText(const QByteArray &text)
 			break;
 		bool changed = false;
 		for (const BattleRecord &r : m.battles)
-			changed = it->session.add(r) || changed;
+			changed = (m.rating ? it->ratingBattles.add(r) : it->session.add(r)) || changed;
 		if (changed)
 			markDataChanged();
 		if (m.type == Type::History && !m.hasMore) {
@@ -343,7 +373,7 @@ void StatsClient::onText(const QByteArray &text)
 // An error about one subscription; the others go on.
 void StatsClient::onFeedError(const protocol::Message &m)
 {
-	const QString key = keyOf(m.accountId, m.realm);
+	const QString key = keyOf(m);
 	auto it = feeds_.find(key);
 	if (it == feeds_.end())
 		return;
@@ -362,9 +392,12 @@ void StatsClient::onFeedError(const protocol::Message &m)
 
 	// Wargaming could not be reached to check a new account: ask again.
 	if (m.retryAfter > 0) {
-		const AccountRef ref = key == ownKey() ? AccountRef{} : AccountRef{m.accountId, m.realm};
+		AccountRef ref; // the key's own regular battles, unless one of the watched
+		for (const AccountRef &w : std::as_const(watched_))
+			if (key != ownKey() && keyOf(w) == key)
+				ref = w;
 		QTimer::singleShot(m.retryAfter * 1000, this, [this, ref] {
-			if (connected_ && (ref.isOwn() || extras_.contains(ref)))
+			if (connected_ && (ref == AccountRef{} || watched_.contains(ref)))
 				subscribe(ref);
 		});
 	}

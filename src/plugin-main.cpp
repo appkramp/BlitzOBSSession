@@ -19,6 +19,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include "plugin.h"
 
 #include "catalog-store.h"
+#include "emblems.h"
 #include "render.h"
 #include "stats-client.h"
 
@@ -145,6 +146,10 @@ void obs_module_post_load(void)
 	g_plugin = new Plugin;
 	g_plugin->layout = g_layout;
 	g_plugin->renderer = new Renderer(moduleFile("icons"));
+	// The streamer's own animated emblems win over the plugin's.
+	char *emblems = obs_module_config_path("leagues");
+	g_plugin->emblems = new Emblems({QString::fromUtf8(emblems), moduleFile("leagues")}, moduleFile("icons"));
+	bfree(emblems);
 	g_plugin->catalog = new CatalogStore();
 	g_plugin->client = new StatsClient();
 
@@ -177,6 +182,7 @@ void obs_module_unload(void)
 		delete g_plugin->client;
 		delete g_plugin->catalog;
 		delete g_plugin->renderer;
+		delete g_plugin->emblems;
 		delete g_plugin;
 		g_plugin = nullptr;
 	}

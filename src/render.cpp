@@ -297,16 +297,26 @@ QImage Renderer::logo(const Logo &l)
 	return source;
 }
 
-QImage Renderer::render(const Table &table, const Style &style, int *tableWidth)
+Rendered Renderer::render(const Table &table, const Style &style)
 {
-	const QImage body = renderTable(table, style);
-	if (tableWidth)
-		*tableWidth = body.width();
-	const QImage pic = logo(style.logo);
-	if (pic.isNull())
-		return body;
+	Rendered body;
+	body.image = renderTable(table, style);
+	body.bodyWidth = body.image.width();
+	return withLogo(std::move(body), style.logo);
+}
 
-	const Logo &l = style.logo;
+Rendered Renderer::render(const RatingCard &card, RatingLook look, const Style &style)
+{
+	return withLogo(look == RatingLook::Card ? ratingCard(card, style) : ratingStrip(card, style), style.logo);
+}
+
+Rendered Renderer::withLogo(Rendered rendered, const Logo &l)
+{
+	const QImage &body = rendered.image;
+	const QImage pic = logo(l);
+	if (pic.isNull())
+		return rendered;
+
 	const int gap = body.isNull() ? 0 : std::max(0, l.gap);
 	const bool beside = l.side == Logo::Side::Left || l.side == Logo::Side::Right;
 	const QSize b = body.isNull() ? QSize(0, 0) : body.size();
@@ -353,7 +363,10 @@ QImage Renderer::render(const Table &table, const Style &style, int *tableWidth)
 	p.setOpacity(std::clamp(l.opacity, 0.0, 1.0));
 	p.drawImage(picAt, pic);
 	p.end();
-	return image;
+	rendered.image = image;
+	if (!rendered.emblem.isEmpty())
+		rendered.emblem.translate(bodyAt);
+	return rendered;
 }
 
 } // namespace bss

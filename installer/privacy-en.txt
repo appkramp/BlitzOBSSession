@@ -5,7 +5,7 @@ Until a key is entered in Tools → Blitz Session Stats…, the plugin sends not
 Once a key is entered, the plugin connects to the statistics server stats.appkramp.com and sends it:
   • the key;
   • the plugin's version, OBS's version and the operating system;
-  • the chosen region and the start of the period;
+  • the chosen region, the start of the period and the kind of battles (regular, rating);
   • the IDs of the accounts you add as separate sources.
 It receives the battle statistics of those accounts.
 

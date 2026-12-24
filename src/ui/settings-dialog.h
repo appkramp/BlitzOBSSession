@@ -5,13 +5,13 @@
 
 #include <QDialog>
 
-class QCheckBox;
 class QComboBox;
 class QDateTimeEdit;
+class QFormLayout;
 class QLabel;
 class QLineEdit;
-class QRadioButton;
 class QTimer;
+class QToolButton;
 
 namespace bss {
 
@@ -30,16 +30,20 @@ private:
 	void applySoon();
 	void updateStatus();
 	void updateKeyHint();
+	bool isSince() const;
 
+	QLabel *dot_;
+	QLabel *status_;
+	QLabel *details_;
+	QFormLayout *form_;
 	QLineEdit *key_;
-	QLabel *keyWarning_;
+	QLabel *keyHint_;
 	QComboBox *realm_;
-	QRadioButton *today_;
-	QRadioButton *since_;
+	QComboBox *period_;
 	QDateTimeEdit *sinceEdit_;
 	QComboBox *language_;
+	QToolButton *advanced_;
 	QLineEdit *server_;
-	QLabel *status_;
 	QTimer *applyTimer_;
 	bool loading_ = false;
 };

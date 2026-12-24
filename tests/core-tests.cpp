@@ -7,6 +7,7 @@
 #include "core/catalog.h"
 #include "core/layout.h"
 #include "core/protocol.h"
+#include "core/rating.h"
 #include "core/session.h"
 #include "core/table.h"
 
@@ -523,6 +524,171 @@ void testColumnOrder()
 	CHECK(!saved.contains("gone"));
 }
 
+BattleRecord rated(qint64 id, int season, std::optional<double> before, const QJsonObject &all)
+{
+	BattleRecord r;
+	const QJsonObject obj{
+		{"id", static_cast<double>(id)},
+		{"tank_id", QJsonValue::Null},
+		{"date", QDateTime::fromSecsSinceEpoch(1798137000 + id % 1000, QTimeZone::UTC).toString(Qt::ISODate)},
+		{"season", season ? QJsonValue(season) : QJsonValue(QJsonValue::Null)},
+		{"rating_before", before ? QJsonValue(*before) : QJsonValue(QJsonValue::Null)},
+		{"values", QJsonObject{{"all", all}}}};
+	CHECK(BattleRecord::fromJson(obj, r, true));
+	return r;
+}
+
+// The messages as the server's docs/overlay.md gives them.
+void testRatingProtocol()
+{
+	using namespace protocol;
+	Message m;
+	CHECK(parse(R"({"type":"welcome","protocol":2,"modes":["random","rating"],"account":{}})", m) && m.ratingMode);
+	CHECK(parse(R"({"type":"welcome","protocol":2,"account":{}})", m) && !m.ratingMode);
+
+	const QDateTime since = QDateTime::fromString("2026-12-24T18:00:00Z", Qt::ISODate);
+	const auto json = [](const QByteArray &b) {
+		return QJsonDocument::fromJson(b).object();
+	};
+	CHECK(json(subscribe(5, "eu", since, 7, true)).value("mode") == "rating");
+	CHECK(!json(subscribe(5, "eu", since, 7)).contains("mode"));
+	CHECK(json(unsubscribe(5, "eu", true)).value("mode") == "rating");
+	CHECK(!json(unsubscribe(5, "eu")).contains("mode"));
+
+	CHECK(parse(R"({"type":"rating","account_id":512345678,"realm":"eu","mode":"rating","season":74,"played":true,
+		"rating":4512.4,"best_rating":4600.1,"calibration_left":0,"place":18250,"players":63091,
+		"updated_at":"2026-12-24T18:31:31Z"})",
+		    m));
+	CHECK(m.type == Message::Type::Rating && m.rating && m.accountId == 512345678 && m.standing.known);
+	CHECK(m.standing.season == 74 && m.standing.played && near(*m.standing.rating, 4512.4));
+	CHECK(*m.standing.place == 18250 && m.standing.players == 63091);
+	CHECK(parse(R"({"type":"rating","mode":"rating","season":74,"played":true,"rating":null,"place":null,
+		"calibration_left":3,"players":63091})",
+		    m));
+	CHECK(!m.standing.rating && !m.standing.place && m.standing.calibrationLeft == 3);
+	CHECK(parse(
+		R"({"type":"rating","mode":"rating","season":null,"played":false,"rating":null,"calibration_left":null,
+		"place":null,"players":0})",
+		m));
+	CHECK(m.standing.known && m.standing.season == 0 && !m.standing.played);
+
+	// Ids are microseconds: exact in a double. The vehicle may be unknown.
+	CHECK(parse(R"({"type":"history","mode":"rating","realm":"eu","has_more":false,"battles":[
+		{"id":1798137091482113,"tank_id":null,"date":"2026-12-24T18:31:07Z","count":1,"season":74,
+		 "rating_before":4500,"rating_after":4512.4,"values":{"all":{"battles":1}}},
+		{"id":1798137091482114,"tank_id":23681,"date":"2026-12-24T18:41:07Z","count":1,"season":null,
+		 "rating_before":null,"rating_after":null,"values":{"all":{"battles":1}}}]})",
+		    m));
+	CHECK(m.battles.size() == 2 && m.battles[0].id == 1798137091482113LL && m.battles[0].tankId == 0);
+	CHECK(m.battles[0].season == 74 && near(*m.battles[0].ratingBefore, 4500));
+	CHECK(m.battles[1].season == 0 && !m.battles[1].ratingBefore);
+	// A regular battle still needs its vehicle.
+	CHECK(parse(R"({"type":"battles","realm":"eu","battles":[{"id":5,"tank_id":null,"values":{"all":{}}}]})", m));
+	CHECK(m.battles.isEmpty() && !m.rating);
+}
+
+void testLeagues()
+{
+	RatingStanding s;
+	CHECK(leagueOf(s) == League::None);
+	s.known = true;
+	s.season = 74;
+	CHECK(leagueOf(s) == League::None);
+	s.played = true;
+	CHECK(leagueOf(s) == League::Silver); // hidden: below 3000
+	const std::pair<double, League> cases[] = {{3000, League::Gold},        {3999.9, League::Gold},
+						   {3999.96, League::Platinum}, {4000, League::Platinum},
+						   {4999.9, League::Platinum},  {5000, League::Diamond}};
+	for (const auto &[rating, league] : cases) {
+		s.rating = rating;
+		CHECK(leagueOf(s) == league);
+	}
+}
+
+void testRatingBattles()
+{
+	RatingBattles b;
+	CHECK(b.isEmpty() && b.lastId() == 0);
+	CHECK(b.add(rated(1798137091000001, 73, 4900, battle(1, 9000, 1, 1, 1, 1))));
+	CHECK(b.add(rated(1798137091000003, 74, 4440, battle(0, 1000, 1, 1, 0, 0))));
+	CHECK(b.add(rated(1798137091000002, 74, 4425.4, battle(1, 3000, 1, 1, 1, 2))));
+	CHECK(!b.add(rated(1798137091000002, 74, 4425.4, battle(1, 3000, 1, 1, 1, 2))));
+	CHECK(b.lastId() == 1798137091000003);
+
+	// The current season's only; the change is from its first battle.
+	RatingBattles::Summary s = b.summary(74);
+	CHECK(near(s.totals.value("battles"), 2) && near(s.totals.value("damage_dealt"), 4000));
+	CHECK(s.start && near(*s.start, 4425.4) && s.lastBattle.isValid());
+	CHECK(b.summary(75).totals.isEmpty() && !b.summary(75).start && !b.summary(75).lastBattle.isValid());
+
+	// A record over two seasons counts, but the change is then not known.
+	b.add(rated(1798137091000004, 0, {}, battle(1, 2000, 1, 1, 1, 1)));
+	s = b.summary(74);
+	CHECK(near(s.totals.value("battles"), 3) && !s.start);
+	b.clear();
+	CHECK(b.isEmpty() && b.lastId() == 0);
+}
+
+void testRatingCard()
+{
+	const Layout layout = shippedLayout();
+	const Translate tr = [](const QString &key) {
+		return key.section('.', -1) + (key.endsWith("Place") ? " %1 %2" : " %1");
+	};
+	RatingOptions o;
+	o.columns = {"damage", "winrate", "name", "gone"};
+	RatingStanding s;
+	RatingBattles b;
+
+	RatingCard c = buildRatingCard(layout, s, b, o, tr);
+	CHECK(c.rating == QString::fromUtf8("—") && !c.value && c.league == League::None);
+	// Only the layout's value columns, in the order asked for.
+	CHECK(c.stats.size() == 2 && c.stats[0].id == "damage" && c.stats[1].id == "winrate");
+	CHECK(c.stats[0].cell.text == QString::fromUtf8("—"));
+
+	s.known = s.played = true;
+	s.season = 74;
+	s.rating = 4512.4;
+	s.place = 18250;
+	s.players = 63091;
+	b.add(rated(1, 74, 4425.4, battle(1, 3000, 1, 1, 1, 2)));
+	c = buildRatingCard(layout, s, b, o, tr);
+	// 4512 − 4425, the numbers as they are shown.
+	CHECK(c.rating == "4512" && near(*c.value, 4512) && c.change == "+87" && c.changeSign == 1);
+	CHECK(c.line == "Place 18,250 63,091" && c.fact == "18,250" && c.league == League::Platinum);
+	CHECK(c.progress && near(*c.progress, 0.5124) && c.progressText == "ToDiamond 488");
+	CHECK(c.stats[0].cell.text == "3000" && near(*c.stats[1].cell.value, 100));
+
+	s.rating = 4400;
+	c = buildRatingCard(layout, s, b, o, tr);
+	CHECK(c.change == QString::fromUtf8("−25") && c.changeSign == -1);
+	s.rating = 4425.1;
+	CHECK(buildRatingCard(layout, s, b, o, tr).change == "0");
+
+	// The top league has no next one; what is switched off is left out.
+	s.rating = 5310;
+	CHECK(!buildRatingCard(layout, s, b, o, tr).progress);
+	s.rating = 3240;
+	s.calibrationLeft = 4;
+	c = buildRatingCard(layout, s, b, o, tr);
+	CHECK(c.line == "Calibration 4" && c.fact == "4" && c.progressText == "ToPlatinum 760");
+	o.showPlace = o.showProgress = false;
+	c = buildRatingCard(layout, s, b, o, tr);
+	CHECK(c.line.isEmpty() && c.fact.isEmpty() && !c.progress);
+	o.showPlace = o.showProgress = true;
+
+	// Hidden: no number and no change, but below every threshold.
+	s.calibrationLeft = 0;
+	s.rating.reset();
+	s.place.reset();
+	c = buildRatingCard(layout, s, b, o, tr);
+	CHECK(c.rating == "Hidden %1" && !c.isNumber && c.value && near(*c.value, 0) && c.change.isEmpty());
+	CHECK(rangeColor(parseRanges("-:#111111;3000:#222222"), *c.value) == "#111111");
+	s.played = false;
+	c = buildRatingCard(layout, s, {}, o, tr);
+	CHECK(c.rating == "None %1" && !c.value && c.line == "Season 74" && c.league == League::None);
+}
+
 } // namespace
 
 int main()
@@ -542,6 +708,10 @@ int main()
 		{"grouping", testGrouping},
 		{"value ranges", testRanges},
 		{"column order", testColumnOrder},
+		{"rating protocol", testRatingProtocol},
+		{"rating leagues", testLeagues},
+		{"rating battles", testRatingBattles},
+		{"rating card", testRatingCard},
 	};
 	for (const auto &[name, fn] : tests) {
 		const int before = failures;

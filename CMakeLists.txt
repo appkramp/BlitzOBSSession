@@ -33,6 +33,8 @@ target_sources(
     src/core/layout.h
     src/core/protocol.cpp
     src/core/protocol.h
+    src/core/rating.cpp
+    src/core/rating.h
     src/core/session.cpp
     src/core/session.h
     src/core/table.cpp
@@ -67,17 +69,21 @@ target_sources(
     src/catalog-store.h
     src/config.cpp
     src/config.h
+    src/emblems.cpp
+    src/emblems.h
     src/net/http.h
     src/net/websocket.h
     src/overlay-source.cpp
     src/plugin-main.cpp
     src/plugin.h
+    src/render-rating.cpp
     src/render.cpp
     src/render.h
     src/stats-client.cpp
     src/stats-client.h
     src/ui/columns-dialog.cpp
     src/ui/columns-dialog.h
+    src/ui/muted-label.h
     src/ui/ranges-dialog.cpp
     src/ui/ranges-dialog.h
     src/ui/settings-dialog.cpp
@@ -100,7 +106,14 @@ if(BSS_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
   target_link_libraries(bss-core-tests PRIVATE bss-core)
   target_compile_definitions(bss-core-tests PRIVATE BSS_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 
-  add_executable(bss-render-preview tests/render-preview.cpp src/render.cpp src/render.h)
+  add_executable(bss-render-preview
+    tests/render-preview.cpp
+    src/emblems.cpp
+    src/emblems.h
+    src/render-rating.cpp
+    src/render.cpp
+    src/render.h
+  )
   target_link_libraries(bss-render-preview PRIVATE bss-core Qt6::Gui Qt6::Svg)
   target_include_directories(bss-render-preview PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
   target_compile_definitions(bss-render-preview PRIVATE BSS_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
