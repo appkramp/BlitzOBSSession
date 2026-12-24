@@ -236,3 +236,74 @@ func TestProtocol1Server(t *testing.T) {
 		t.Fatalf("protocol 1 names no account: %v", m)
 	}
 }
+
+func TestRatingMode(t *testing.T) {
+	s, url := newTestServer(t)
+	start := time.Now().UTC().Add(-time.Hour)
+	s.setStanding(ownID, "eu", func(st *standing) { st.played, st.rating = true, 4500 })
+	for i := range 3 {
+		s.addRating(ownID, "eu", 0, start.Add(time.Duration(i)*time.Minute), 10)
+	}
+	c := dial(t, url)
+	c.send(map[string]any{"type": "hello", "protocol": 2, "key": "k"})
+	if m := c.recv(); len(m["modes"].([]any)) != 2 {
+		t.Fatal(m)
+	}
+	// Both modes of one account live side by side.
+	c.send(map[string]any{"type": "subscribe", "realm": "eu", "since": start.Unix()})
+	for _, want := range []string{"subscribed", "history"} {
+		if m := c.recv(); m["type"] != want || m["mode"] != nil {
+			t.Fatal(m)
+		}
+	}
+	c.send(map[string]any{"type": "subscribe", "realm": "eu", "since": start.Unix(), "mode": "rating"})
+	var types []string
+	battles := 0
+	for {
+		m := c.recv()
+		if m["mode"] != "rating" {
+			t.Fatal(m)
+		}
+		types = append(types, m["type"].(string))
+		if m["type"] == "rating" && (m["rating"] != 4530.0 || m["place"] == nil) {
+			t.Fatal(m)
+		}
+		if m["type"] == "history" {
+			battles += len(m["battles"].([]any))
+			if m["has_more"] == false {
+				break
+			}
+		}
+	}
+	if got := strings.Join(types, " "); got != "subscribed rating history history" || battles != 3 {
+		t.Fatal(got, battles)
+	}
+	// A battle: the standing first. A standing may also move alone.
+	rec := s.addRating(ownID, "eu", 0, time.Now().UTC(), -12.5)
+	if m := c.recv(); m["type"] != "rating" || m["rating"] != 4517.5 {
+		t.Fatal(m)
+	}
+	m := c.recv()
+	b := m["battles"].([]any)[0].(map[string]any)
+	if m["type"] != "battles" || b["id"] != float64(rec.ID) || b["tank_id"] != nil || b["rating_change"] != -12.5 {
+		t.Fatal(m)
+	}
+	s.setStanding(ownID, "eu", func(st *standing) { st.rating = 0 })
+	if m := c.recv(); m["type"] != "rating" || m["rating"] != nil || m["place"] != nil || m["played"] != true {
+		t.Fatal(m)
+	}
+	c.send(map[string]any{"type": "subscribe", "realm": "eu", "since": start.Unix(), "mode": "x"})
+	if m := c.recv(); m["code"] != "bad_request" || m["fatal"] != false {
+		t.Fatal(m)
+	}
+	// Ending one mode leaves the other.
+	c.send(map[string]any{"type": "unsubscribe", "realm": "eu", "account_id": ownID, "mode": "rating"})
+	if m := c.recv(); m["type"] != "unsubscribed" || m["mode"] != "rating" {
+		t.Fatal(m)
+	}
+	s.addRating(ownID, "eu", 0, time.Now().UTC(), 1)
+	s.add(ownID, "eu", 2, time.Now().UTC(), 0)
+	if m := c.recv(); m["type"] != "battles" || m["mode"] != nil {
+		t.Fatal(m)
+	}
+}
