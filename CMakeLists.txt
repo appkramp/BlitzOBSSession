@@ -106,7 +106,8 @@ if(BSS_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
   target_link_libraries(bss-core-tests PRIVATE bss-core)
   target_compile_definitions(bss-core-tests PRIVATE BSS_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 
-  add_executable(bss-render-preview
+  add_executable(
+    bss-render-preview
     tests/render-preview.cpp
     src/emblems.cpp
     src/emblems.h
